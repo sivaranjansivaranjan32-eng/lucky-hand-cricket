@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "15687903563",
+    "project_id": "strategic-purpose-w3zd3",
+    "storage_bucket": "strategic-purpose-w3zd3.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:15687903563:android:b81ddb97a0984ddc3860ce",
+        "android_client_info": {
+          "package_name": "com.luckyhandcricket.lucky_hand_cricket"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "15687903563-eipghbnep72phnqqt1em7jive96q9jci.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCMUa1W_X1UqiyGwO4aq5O_-AG0GSaHEeA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "15687903563-eipghbnep72phnqqt1em7jive96q9jci.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

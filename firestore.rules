@@ -1,0 +1,988 @@
+rules_version = '2';
+
+// Assumed Data Model (Database: lucky-hand-cricket-db):
+// - /users/{uid}: Public PII-free player profile (uid, displayName, avatarId, role, isOnline, career stats, lastUsernameChangedAt, createdAt, updatedAt)
+// - /users_private/{uid}: Owner-only email (bound to verified auth email), accessibility, commentary settings, notificationsEnabled, blockedUserIds, updatedAt
+// - /matches/{matchId}: Real-time 1v1, Team vs Team, and BCC Tournament match rooms (explicit isPublic boolean, fail-closed for listing)
+// - /matches/{matchId}/messages/{messageId}: In-game chat messages scoped strictly to match participants
+// - /match_history/{recordId}: Immutable completed match records (deterministic ID: matchId_uid) owned by ownerUid
+// - /teams/{teamId}: Private member-only cricket clubs (ownerUid, captainUid, memberIds, memberNames, inviteCode, stats)
+// - /teams/{teamId}/messages/{messageId}: Team chat messages scoped strictly to team members
+// - /team_invites/{inviteCode}: Exact-code lookup doc (no list/enumeration, ^[A-Z0-9]{8,12}$) verified against parent team
+// - /team_join_claims/{claimId}: Write-only proof doc (claimId == inviteCode_uid) proving caller possesses secret team inviteCode
+// - /tournaments/{tournamentId}: BCC and custom team tournaments scoped to ownerUid / participantUids
+// - /tournament_invites/{inviteCode}: Exact-code lookup doc verified against parent tournament
+// - /tournament_join_claims/{claimId}: Write-only proof doc (claimId == inviteCode_uid) proving caller possesses secret tournament inviteCode
+// - /notifications/{notificationId}: Invite notifications between senderUid and recipientUid with strict target verification
+// - /reports/{reportId}: Write-only moderation reports created by reporterUid
+//
+// Starter Tier Note: This project runs on billing-free Google Cloud Starter Tier without Cloud Functions (Admin SDK).
+// Therefore client-direct gameplay resolution enforces exact Hand Cricket arithmetic in pure CEL below.
+// Before wide Play Store scale, move authoritative move adjudication (commit-reveal / hidden moves) and online stats to Cloud Functions/Admin SDK.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonNegInt(val) {
+      return val is int && val >= 0;
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() <= 320 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
+    }
+
+    // Supports multi-line text and all Indic scripts (Tamil, Hindi, Telugu, Kannada, Malayalam)
+    function hasVisibleText(val) {
+      return val is string && val.matches("(?s).*[^\\s].*");
+    }
+
+    function matchesProfileName(name) {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && name == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.displayName;
+    }
+
+    function isValidUserProfile(d) {
+      return hasRequiredFields([
+          'uid', 'displayName', 'role', 'matchesPlayed', 'matchesWon',
+          'matchesLost', 'runsScored', 'fours', 'sixes', 'fifties',
+          'hundreds', 'wickets', 'highestScore', 'lastUsernameChangedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'uid', 'displayName', 'avatarId', 'role', 'isOnline',
+          'matchesPlayed', 'matchesWon', 'matchesLost', 'runsScored',
+          'fours', 'sixes', 'fifties', 'hundreds', 'wickets',
+          'highestScore', 'lastUsernameChangedAt', 'createdAt', 'updatedAt'
+        ])
+        && d.uid is string && d.uid.size() > 0 && d.uid.size() <= 128
+        && d.displayName is string && d.displayName.size() >= 2 && d.displayName.size() <= 40
+        && hasVisibleText(d.displayName)
+        && (!('avatarId' in d) || (d.avatarId is string && d.avatarId.size() <= 50))
+        && d.role is string && d.role == 'user'
+        && (!('isOnline' in d) || d.isOnline is bool)
+        && isNonNegInt(d.matchesPlayed)
+        && isNonNegInt(d.matchesWon)
+        && isNonNegInt(d.matchesLost)
+        && isNonNegInt(d.runsScored)
+        && isNonNegInt(d.fours)
+        && isNonNegInt(d.sixes)
+        && isNonNegInt(d.fifties)
+        && isNonNegInt(d.hundreds)
+        && isNonNegInt(d.wickets)
+        && isNonNegInt(d.highestScore)
+        && d.lastUsernameChangedAt is timestamp
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(d) {
+      return hasRequiredFields([
+          'uid', 'email', 'isVisuallyImpaired', 'commentaryEnabled',
+          'commentaryLanguage', 'selectedCommentators', 'notificationsEnabled',
+          'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'uid', 'email', 'isVisuallyImpaired', 'textScaleFactor',
+          'audioFeedbackEnabled', 'commentaryEnabled', 'commentaryLanguage',
+          'selectedCommentators', 'commentaryVolume', 'commentarySpeed',
+          'aiCommentaryEndpoint', 'notificationsEnabled', 'blockedUserIds',
+          'updatedAt'
+        ])
+        && d.uid is string && d.uid.size() <= 128
+        && isValidEmail(d.email)
+        && d.isVisuallyImpaired is bool
+        && (!('textScaleFactor' in d) || (d.textScaleFactor is number && d.textScaleFactor >= 0.8 && d.textScaleFactor <= 1.8))
+        && (!('audioFeedbackEnabled' in d) || d.audioFeedbackEnabled is bool)
+        && d.commentaryEnabled is bool
+        && d.commentaryLanguage is string && d.commentaryLanguage in ['ta', 'en', 'hi', 'te', 'kn', 'ml']
+        && d.selectedCommentators is list && d.selectedCommentators.size() >= 1 && d.selectedCommentators.size() <= 3
+        && (!('commentaryVolume' in d) || (d.commentaryVolume is number && d.commentaryVolume >= 0 && d.commentaryVolume <= 1))
+        && (!('commentarySpeed' in d) || (d.commentarySpeed is number && d.commentarySpeed >= 0.25 && d.commentarySpeed <= 1.5))
+        && (!('aiCommentaryEndpoint' in d) || (d.aiCommentaryEndpoint is string && d.aiCommentaryEndpoint.size() <= 300 && (d.aiCommentaryEndpoint == '' || d.aiCommentaryEndpoint.matches("^https://.+"))))
+        && d.notificationsEnabled is bool
+        && (!('blockedUserIds' in d) || (d.blockedUserIds is list && d.blockedUserIds.size() <= 100))
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidUsernameCooldown() {
+      return (request.resource.data.displayName == resource.data.displayName
+          && areImmutableFieldsUnchanged(['lastUsernameChangedAt']))
+        || (request.resource.data.displayName != resource.data.displayName
+          && request.time >= resource.data.lastUsernameChangedAt + duration.value(24, 'h')
+          && request.resource.data.lastUsernameChangedAt == request.time);
+    }
+
+    function isValidStatsUpdate() {
+      let runDelta = request.resource.data.runsScored - resource.data.runsScored;
+      let fourDelta = request.resource.data.fours - resource.data.fours;
+      let sixDelta = request.resource.data.sixes - resource.data.sixes;
+      let fiftyDelta = request.resource.data.fifties - resource.data.fifties;
+      let hundredDelta = request.resource.data.hundreds - resource.data.hundreds;
+      return areImmutableFieldsUnchanged([
+          'matchesPlayed', 'matchesWon', 'matchesLost', 'runsScored',
+          'fours', 'sixes', 'fifties', 'hundreds', 'wickets', 'highestScore'
+        ])
+        || (request.resource.data.matchesPlayed == resource.data.matchesPlayed + 1
+          && request.resource.data.matchesWon >= resource.data.matchesWon
+          && request.resource.data.matchesWon <= resource.data.matchesWon + 1
+          && request.resource.data.matchesLost >= resource.data.matchesLost
+          && request.resource.data.matchesLost <= resource.data.matchesLost + 1
+          && ((request.resource.data.matchesWon - resource.data.matchesWon)
+              + (request.resource.data.matchesLost - resource.data.matchesLost)) <= 1
+          && runDelta >= 0 && runDelta <= 1800
+          && fourDelta >= 0 && fourDelta <= 300
+          && sixDelta >= 0 && sixDelta <= 300
+          && (fourDelta * 4 + sixDelta * 6) <= runDelta
+          && fiftyDelta >= 0 && fiftyDelta <= 1 && (fiftyDelta == 0 || runDelta >= 50)
+          && hundredDelta >= 0 && hundredDelta <= 1 && (hundredDelta == 0 || runDelta >= 100)
+          && request.resource.data.wickets >= resource.data.wickets
+          && request.resource.data.wickets <= resource.data.wickets + 10
+          && request.resource.data.highestScore >= resource.data.highestScore
+          && (request.resource.data.highestScore == resource.data.highestScore
+              || request.resource.data.highestScore == runDelta));
+    }
+
+    function isValidMatch(d) {
+      return hasRequiredFields([
+          'matchId', 'mode', 'status', 'isPublic', 'hostUid', 'hostName', 'guestUid',
+          'totalOvers', 'totalWickets', 'currentInnings',
+          'innings1Runs', 'innings1Wickets', 'innings1Balls',
+          'innings2Runs', 'innings2Wickets', 'innings2Balls',
+          'targetRuns', 'hostMove', 'guestMove', 'roundNumber',
+          'participantIds', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'matchId', 'mode', 'status', 'inviteCode', 'isPublic', 'hostUid', 'hostName',
+          'guestUid', 'guestName', 'totalOvers', 'totalWickets',
+          'tossWinnerUid', 'tossChoice', 'currentBattingUid', 'currentInnings',
+          'innings1Runs', 'innings1Wickets', 'innings1Balls',
+          'innings2Runs', 'innings2Wickets', 'innings2Balls',
+          'targetRuns', 'hostMove', 'guestMove', 'roundNumber',
+          'lastBallEvent', 'winnerUid', 'winnerName', 'participantIds',
+          'teamAId', 'teamBId', 'tournamentId', 'statsRecordedByUids',
+          'createdAt', 'updatedAt'
+        ])
+        && d.matchId is string && d.matchId.size() <= 128
+        && d.mode in ['one_v_one', 'team_v_team', 'bcc_tournament']
+        && d.status in ['waiting', 'toss', 'innings1', 'innings2', 'completed', 'abandoned']
+        && (!('inviteCode' in d) || (d.inviteCode is string && d.inviteCode.matches("^[A-Z0-9]{8,12}$")))
+        && d.isPublic is bool
+        && d.hostUid is string && d.hostUid.size() <= 128
+        && d.hostName is string && d.hostName.size() <= 40
+        && d.guestUid is string && d.guestUid.size() <= 128
+        && (!('guestName' in d) || (d.guestName is string && d.guestName.size() <= 40))
+        && d.totalOvers is int && d.totalOvers >= 1 && d.totalOvers <= 50
+        && d.totalWickets is int && d.totalWickets >= 1 && d.totalWickets <= 10
+        && d.currentInnings in [1, 2]
+        && isNonNegInt(d.innings1Runs) && d.innings1Runs <= d.totalOvers * 36
+        && isNonNegInt(d.innings1Wickets) && d.innings1Wickets <= d.totalWickets
+        && isNonNegInt(d.innings1Balls) && d.innings1Balls <= d.totalOvers * 6
+        && isNonNegInt(d.innings2Runs) && d.innings2Runs <= d.totalOvers * 36
+        && isNonNegInt(d.innings2Wickets) && d.innings2Wickets <= d.totalWickets
+        && isNonNegInt(d.innings2Balls) && d.innings2Balls <= d.totalOvers * 6
+        && isNonNegInt(d.targetRuns) && d.targetRuns <= d.totalOvers * 36 + 1
+        && d.hostMove is int && d.hostMove >= 0 && d.hostMove <= 6
+        && d.guestMove is int && d.guestMove >= 0 && d.guestMove <= 6
+        && isNonNegInt(d.roundNumber) && d.roundNumber <= d.totalOvers * 12 + 2
+        && (!('lastBallEvent' in d) || (d.lastBallEvent is string && d.lastBallEvent.size() <= 200))
+        && (!('winnerUid' in d) || (d.winnerUid is string && d.winnerUid.size() <= 128))
+        && (!('winnerName' in d) || (d.winnerName is string && d.winnerName.size() <= 40))
+        && (!('tossWinnerUid' in d) || (d.tossWinnerUid is string && d.tossWinnerUid.size() <= 128))
+        && (!('tossChoice' in d) || (d.tossChoice is string && d.tossChoice in ['', 'bat', 'bowl']))
+        && (!('currentBattingUid' in d) || (d.currentBattingUid is string && d.currentBattingUid.size() <= 128))
+        && d.participantIds is list && d.participantIds.size() >= 1 && d.participantIds.size() <= 22
+        && (!('teamAId' in d) || (d.teamAId is string && d.teamAId.size() <= 128))
+        && (!('teamBId' in d) || (d.teamBId is string && d.teamBId.size() <= 128))
+        && (!('tournamentId' in d) || (d.tournamentId is string && d.tournamentId.size() <= 128))
+        && (!('statsRecordedByUids' in d) || (d.statsRecordedByUids is list && d.statsRecordedByUids.size() <= 22))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isAuthorizedPrivateMatchGuest(m) {
+      return (m.get('teamBId', '') != ''
+          && exists(/databases/$(database)/documents/teams/$(m.teamBId))
+          && request.auth.uid in get(/databases/$(database)/documents/teams/$(m.teamBId)).data.memberIds)
+        || (m.get('tournamentId', '') != ''
+          && exists(/databases/$(database)/documents/tournaments/$(m.tournamentId))
+          && request.auth.uid in get(/databases/$(database)/documents/tournaments/$(m.tournamentId)).data.participantUids)
+        || (m.get('inviteCode', '') != ''
+          && exists(/databases/$(database)/documents/match_invites/$(m.get('inviteCode', '')))
+          && get(/databases/$(database)/documents/match_invites/$(m.get('inviteCode', ''))).data.matchId == m.matchId
+          && !exists(/databases/$(database)/documents/match_join_claims/$(m.get('inviteCode', '') + '_' + request.auth.uid))
+          && existsAfter(/databases/$(database)/documents/match_join_claims/$(m.get('inviteCode', '') + '_' + request.auth.uid))
+          && getAfter(/databases/$(database)/documents/match_join_claims/$(m.get('inviteCode', '') + '_' + request.auth.uid)).data.matchId == m.matchId
+          && getAfter(/databases/$(database)/documents/match_join_claims/$(m.get('inviteCode', '') + '_' + request.auth.uid)).data.createdAt == request.time);
+    }
+
+    function isExactDeliveryOutcome(oldR, oldW, newR, newW, hostMove, guestMove, hostBatting) {
+      return (hostMove == guestMove && newW == oldW + 1 && newR == oldR)
+        || (hostMove != guestMove
+            && newW == oldW
+            && ((hostBatting && newR == oldR + hostMove)
+                || (!hostBatting && newR == oldR + guestMove)));
+    }
+
+    function isForwardMatchStatus(oldS, newS) {
+      return newS == oldS
+        || (oldS == 'waiting' && newS in ['toss', 'abandoned'])
+        || (oldS == 'toss' && newS in ['innings1', 'abandoned'])
+        || (oldS == 'innings1' && newS in ['innings2', 'abandoned'])
+        || (oldS == 'innings2' && newS in ['completed', 'abandoned']);
+    }
+
+    function isValidChatMessage(d, docId) {
+      return hasRequiredFields(['messageId', 'senderUid', 'senderName', 'text', 'createdAt'])
+        && hasOnlyAllowedFields(['messageId', 'senderUid', 'senderName', 'text', 'isSystem', 'createdAt'])
+        && d.messageId == docId
+        && d.messageId is string && d.messageId.size() <= 128
+        && d.senderUid is string && d.senderUid == request.auth.uid
+        && d.senderName is string && d.senderName.size() <= 40 && matchesProfileName(d.senderName)
+        && d.text is string && hasVisibleText(d.text) && d.text.size() <= 500
+        && (!('isSystem' in d) || d.isSystem == false)
+        && d.createdAt == request.time;
+    }
+
+    function isValidMatchHistory(d, docId) {
+      return hasRequiredFields([
+          'recordId', 'ownerUid', 'matchId', 'mode', 'opponentName',
+          'result', 'runsScored', 'fours', 'sixes', 'wicketsTaken',
+          'ballsFaced', 'opponentScore', 'oversPlayed', 'playedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'recordId', 'ownerUid', 'matchId', 'mode', 'opponentName',
+          'result', 'runsScored', 'fours', 'sixes', 'wicketsTaken',
+          'ballsFaced', 'opponentScore', 'oversPlayed', 'tournamentName',
+          'playedAt'
+        ])
+        && d.recordId == d.matchId + '_' + request.auth.uid
+        && d.recordId == docId
+        && d.ownerUid is string && d.ownerUid == request.auth.uid
+        && d.matchId is string && d.matchId.size() >= 1 && d.matchId.size() <= 128
+        && d.mode in ['computer', 'one_v_one', 'team_v_team', 'bcc_tournament']
+        && d.opponentName is string && hasVisibleText(d.opponentName) && d.opponentName.size() <= 60
+        && d.result in ['won', 'lost', 'tied']
+        && isNonNegInt(d.runsScored) && d.runsScored <= 1800
+        && isNonNegInt(d.fours) && d.fours <= 300
+        && isNonNegInt(d.sixes) && d.sixes <= 300
+        && (d.fours * 4 + d.sixes * 6) <= d.runsScored
+        && isNonNegInt(d.wicketsTaken) && d.wicketsTaken <= 10
+        && isNonNegInt(d.ballsFaced) && d.ballsFaced <= 300
+        && isNonNegInt(d.opponentScore) && d.opponentScore <= 1800
+        && d.oversPlayed is string && hasVisibleText(d.oversPlayed) && d.oversPlayed.size() <= 20
+        && (!('tournamentName' in d) || (d.tournamentName is string && d.tournamentName.size() <= 100))
+        && d.playedAt == request.time;
+    }
+
+    function isValidTeam(d) {
+      return hasRequiredFields([
+          'teamId', 'name', 'logoId', 'ownerUid', 'captainUid',
+          'inviteCode', 'memberIds', 'matchesPlayed', 'wins', 'losses',
+          'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'teamId', 'name', 'logoId', 'ownerUid', 'captainUid',
+          'inviteCode', 'memberIds', 'memberNames', 'matchesPlayed',
+          'wins', 'losses', 'createdAt', 'updatedAt'
+        ])
+        && d.teamId is string && d.teamId.size() <= 128
+        && d.name is string && d.name.size() >= 2 && d.name.size() <= 50 && hasVisibleText(d.name)
+        && d.logoId is string && d.logoId.size() <= 40
+        && d.ownerUid is string && d.ownerUid.size() <= 128
+        && d.captainUid is string && d.captainUid.size() <= 128
+        && d.inviteCode is string && d.inviteCode.matches("^[A-Z0-9]{8,12}$")
+        && d.memberIds is list && d.memberIds.size() >= 1 && d.memberIds.size() <= 20
+        && d.memberIds.size() == d.memberIds.toSet().size()
+        && (!('memberNames' in d) || (d.memberNames is map && d.memberNames.size() <= 20))
+        && isNonNegInt(d.matchesPlayed)
+        && isNonNegInt(d.wins)
+        && isNonNegInt(d.losses)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidTournament(d) {
+      return hasRequiredFields([
+          'tournamentId', 'ownerUid', 'type', 'name', 'format',
+          'status', 'participantUids', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'tournamentId', 'ownerUid', 'type', 'name', 'format', 'inviteCode',
+          'countryCode', 'countryName', 'squadPlayerIds', 'captainPlayerId',
+          'rulesSummary', 'status', 'teams', 'fixtures', 'standings',
+          'winnerTeamName', 'participantUids', 'createdAt', 'updatedAt'
+        ])
+        && (!('inviteCode' in d) || (d.inviteCode is string && d.inviteCode.matches("^[A-Z0-9]{8,12}$")))
+        && d.tournamentId is string && d.tournamentId.size() <= 128
+        && d.ownerUid is string && d.ownerUid.size() <= 128
+        && d.type in ['bcc', 'team']
+        && d.name is string && d.name.size() >= 2 && d.name.size() <= 80 && hasVisibleText(d.name)
+        && d.format is string && d.format.size() <= 40
+        && (!('countryCode' in d) || (d.countryCode is string && d.countryCode.size() <= 10))
+        && (!('countryName' in d) || (d.countryName is string && d.countryName.size() <= 60))
+        && (!('squadPlayerIds' in d) || (d.squadPlayerIds is list && d.squadPlayerIds.size() <= 25))
+        && (!('captainPlayerId' in d) || (d.captainPlayerId is string && d.captainPlayerId.size() <= 80))
+        && (!('rulesSummary' in d) || (d.rulesSummary is string && d.rulesSummary.size() <= 500))
+        && d.status in ['setup', 'group', 'semifinal', 'final', 'completed']
+        && (!('teams' in d) || (d.teams is list && d.teams.size() <= 16))
+        && (!('fixtures' in d) || (d.fixtures is list && d.fixtures.size() <= 60))
+        && (!('standings' in d) || (d.standings is list && d.standings.size() <= 16))
+        && (!('winnerTeamName' in d) || (d.winnerTeamName is string && d.winnerTeamName.size() <= 80))
+        && d.participantUids is list && d.participantUids.size() >= 1 && d.participantUids.size() <= 32
+        && d.participantUids.size() == d.participantUids.toSet().size()
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isForwardTournamentStatus(oldS, newS) {
+      return newS == oldS
+        || (oldS == 'setup' && newS in ['group', 'semifinal', 'final', 'completed'])
+        || (oldS == 'group' && newS in ['semifinal', 'final', 'completed'])
+        || (oldS == 'semifinal' && newS in ['final', 'completed'])
+        || (oldS == 'final' && newS == 'completed');
+    }
+
+    function isValidNotification(d) {
+      return hasRequiredFields([
+          'notificationId', 'recipientUid', 'senderUid', 'type',
+          'title', 'body', 'isRead', 'status', 'createdAt'
+        ])
+        && hasOnlyAllowedFields([
+          'notificationId', 'recipientUid', 'senderUid', 'senderName',
+          'type', 'title', 'body', 'targetId', 'isRead', 'status', 'createdAt'
+        ])
+        && d.notificationId is string && d.notificationId.size() <= 128
+        && d.recipientUid is string && d.recipientUid.size() <= 128
+        && d.senderUid is string && d.senderUid.size() <= 128
+        && (!('senderName' in d) || (d.senderName is string && d.senderName.size() <= 40))
+        && d.type in ['match_invite', 'team_invite', 'tournament_invite', 'match_start', 'match_complete', 'tournament_update', 'account']
+        && d.title is string && d.title.size() <= 100
+        && d.body is string && d.body.size() <= 300
+        && (!('targetId' in d) || (d.targetId is string && d.targetId.size() <= 128))
+        && d.isRead is bool
+        && d.status in ['pending', 'accepted', 'declined', 'info']
+        && d.createdAt is timestamp;
+    }
+
+    function isAuthorizedInviteTarget(type, targetId) {
+      return targetId is string && targetId.size() > 0 && (
+        (type == 'match_invite'
+          && exists(/databases/$(database)/documents/matches/$(targetId))
+          && get(/databases/$(database)/documents/matches/$(targetId)).data.status == 'waiting'
+          && get(/databases/$(database)/documents/matches/$(targetId)).data.guestUid == ''
+          && request.auth.uid in get(/databases/$(database)/documents/matches/$(targetId)).data.participantIds)
+        || (type == 'team_invite'
+          && exists(/databases/$(database)/documents/teams/$(targetId))
+          && (get(/databases/$(database)/documents/teams/$(targetId)).data.ownerUid == request.auth.uid
+              || get(/databases/$(database)/documents/teams/$(targetId)).data.captainUid == request.auth.uid)
+          && exists(/databases/$(database)/documents/team_invites/$(get(/databases/$(database)/documents/teams/$(targetId)).data.inviteCode)))
+        || (type == 'tournament_invite'
+          && exists(/databases/$(database)/documents/tournaments/$(targetId))
+          && get(/databases/$(database)/documents/tournaments/$(targetId)).data.ownerUid == request.auth.uid
+          && get(/databases/$(database)/documents/tournaments/$(targetId)).data.status != 'completed'
+          && get(/databases/$(database)/documents/tournaments/$(targetId)).data.get('inviteCode', '') != ''
+          && exists(/databases/$(database)/documents/tournament_invites/$(get(/databases/$(database)/documents/tournaments/$(targetId)).data.get('inviteCode', ''))))
+      );
+    }
+
+    // ---- PUBLIC PII-FREE USER PROFILES ----
+    match /users/{uid} {
+      allow get, list: if isAuthenticated();
+      allow create: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && isValidUserProfile(request.resource.data)
+        && request.resource.data.matchesPlayed == 0
+        && request.resource.data.matchesWon == 0
+        && request.resource.data.matchesLost == 0
+        && request.resource.data.runsScored == 0
+        && request.resource.data.fours == 0
+        && request.resource.data.sixes == 0
+        && request.resource.data.fifties == 0
+        && request.resource.data.hundreds == 0
+        && request.resource.data.wickets == 0
+        && request.resource.data.highestScore == 0
+        && request.resource.data.lastUsernameChangedAt == request.time
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidUserProfile(request.resource.data)
+        && areImmutableFieldsUnchanged(['uid', 'role', 'createdAt'])
+        && request.resource.data.updatedAt == request.time
+        && isValidUsernameCooldown()
+        && isValidStatsUpdate();
+      // Disallow client delete so users cannot bypass the 24-hour username cooldown via delete+recreate.
+      allow delete: if false;
+    }
+
+    // ---- PRIVATE OWNER-ONLY USER SETTINGS & PII ----
+    match /users_private/{uid} {
+      allow get, list, delete: if isOwner(uid);
+      allow create: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && isValidUserPrivate(request.resource.data)
+        && request.auth.token.email_verified == true
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidUserPrivate(request.resource.data)
+        && areImmutableFieldsUnchanged(['uid', 'email'])
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    // ---- ONLINE MATCHES (EXACT HAND CRICKET ARITHMETIC, PRIVATE TEAM/TOURNAMENT SUPPORT) ----
+    match /matches/{matchId} {
+      allow get: if isAuthenticated()
+        && ((resource.data.status == 'waiting'
+              && (resource.data.get('isPublic', false) == true
+                  || isAuthorizedPrivateMatchGuest(resource.data)))
+            || resource.data.hostUid == request.auth.uid
+            || resource.data.guestUid == request.auth.uid
+            || request.auth.uid in resource.data.participantIds);
+      allow list: if isAuthenticated()
+        && ((resource.data.status == 'waiting' && resource.data.get('isPublic', false) == true)
+            || resource.data.hostUid == request.auth.uid
+            || resource.data.guestUid == request.auth.uid
+            || request.auth.uid in resource.data.participantIds);
+      allow create: if isAuthenticated()
+        && isValidMatch(request.resource.data)
+        && request.resource.data.matchId == matchId
+        && request.resource.data.hostUid == request.auth.uid
+        && matchesProfileName(request.resource.data.hostName)
+        && request.resource.data.guestUid == ''
+        && request.resource.data.get('guestName', '') == ''
+        && (request.resource.data.get('teamAId', '') == '' || request.resource.data.get('teamAId', '') != request.resource.data.get('teamBId', ''))
+        && request.resource.data.status == 'waiting'
+        && request.resource.data.participantIds == [request.auth.uid]
+        && request.resource.data.currentInnings == 1
+        && request.resource.data.innings1Runs == 0
+        && request.resource.data.innings1Wickets == 0
+        && request.resource.data.innings1Balls == 0
+        && request.resource.data.innings2Runs == 0
+        && request.resource.data.innings2Wickets == 0
+        && request.resource.data.innings2Balls == 0
+        && request.resource.data.targetRuns == 0
+        && request.resource.data.hostMove == 0
+        && request.resource.data.guestMove == 0
+        && request.resource.data.roundNumber == 0
+        && request.resource.data.get('currentBattingUid', '') == ''
+        && request.resource.data.get('lastBallEvent', '') == ''
+        && request.resource.data.get('winnerUid', '') == ''
+        && request.resource.data.get('winnerName', '') == ''
+        && request.resource.data.get('tossWinnerUid', '') == ''
+        && request.resource.data.get('tossChoice', '') == ''
+        && request.resource.data.get('statsRecordedByUids', []).size() == 0
+        && (request.resource.data.get('teamAId', '') == ''
+            || (exists(/databases/$(database)/documents/teams/$(request.resource.data.teamAId))
+                && request.auth.uid in get(/databases/$(database)/documents/teams/$(request.resource.data.teamAId)).data.memberIds))
+        && (request.resource.data.get('teamBId', '') == ''
+            || exists(/databases/$(database)/documents/teams/$(request.resource.data.teamBId)))
+        && (request.resource.data.get('tournamentId', '') == ''
+            || (exists(/databases/$(database)/documents/tournaments/$(request.resource.data.tournamentId))
+                && request.auth.uid in get(/databases/$(database)/documents/tournaments/$(request.resource.data.tournamentId)).data.participantUids))
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isAuthenticated()
+        && isValidMatch(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'matchId', 'mode', 'hostUid', 'hostName', 'inviteCode', 'isPublic',
+          'totalOvers', 'totalWickets', 'teamAId', 'teamBId',
+          'tournamentId', 'createdAt'
+        ])
+        && request.resource.data.updatedAt == request.time
+        && isForwardMatchStatus(resource.data.status, request.resource.data.status)
+        && (
+          // Self-append statsRecordedByUids after match completes or forfeits with a winner (strict +1 size)
+          ((resource.data.status == 'completed'
+              || (resource.data.status == 'abandoned' && resource.data.get('winnerUid', '') != ''))
+            && request.auth.uid in resource.data.participantIds
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['statsRecordedByUids', 'updatedAt'])
+            && !(request.auth.uid in resource.data.get('statsRecordedByUids', []))
+            && request.resource.data.statsRecordedByUids.size() == resource.data.get('statsRecordedByUids', []).size() + 1
+            && request.resource.data.statsRecordedByUids.toSet() == resource.data.get('statsRecordedByUids', []).toSet().union([request.auth.uid].toSet()))
+          ||
+          // Active-match transitions
+          (!(resource.data.status in ['completed', 'abandoned']) && (
+            // Guest joining an empty waiting seat (public OR authorized private team/tournament)
+            (resource.data.status == 'waiting'
+              && resource.data.guestUid == ''
+              && (resource.data.get('isPublic', false) == true
+                  || isAuthorizedPrivateMatchGuest(resource.data))
+              && request.resource.data.guestUid == request.auth.uid
+              && 'guestName' in request.resource.data
+              && matchesProfileName(request.resource.data.guestName)
+              && request.resource.data.status == 'toss'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'guestUid', 'guestName', 'participantIds', 'status', 'tossWinnerUid', 'updatedAt'
+              ])
+              && ((resource.data.createdAt.toMillis() % 2 == 0 && request.resource.data.tossWinnerUid == resource.data.hostUid)
+                  || (resource.data.createdAt.toMillis() % 2 != 0 && request.resource.data.tossWinnerUid == request.auth.uid))
+              && !(request.auth.uid in resource.data.participantIds)
+              && request.resource.data.participantIds.size() == resource.data.participantIds.size() + 1
+              && request.resource.data.participantIds.size() == request.resource.data.participantIds.toSet().size()
+              && request.resource.data.participantIds.toSet() == resource.data.participantIds.toSet().union([request.auth.uid].toSet()))
+            ||
+            // Toss winner choosing bat or bowl (currentBattingUid strictly matches tossChoice)
+            (resource.data.status == 'toss'
+              && request.auth.uid == resource.data.tossWinnerUid
+              && request.resource.data.status == 'innings1'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'tossChoice', 'currentBattingUid', 'status', 'lastBallEvent', 'updatedAt'
+              ])
+              && ((request.resource.data.tossChoice == 'bat' && request.resource.data.currentBattingUid == request.auth.uid)
+                  || (request.resource.data.tossChoice == 'bowl'
+                      && request.resource.data.currentBattingUid != request.auth.uid
+                      && request.resource.data.currentBattingUid in resource.data.participantIds)))
+            ||
+            // Host submitting only their own move
+            (request.auth.uid == resource.data.hostUid
+              && resource.data.status in ['innings1', 'innings2']
+              && resource.data.hostMove == 0
+              && request.resource.data.hostMove >= 1
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hostMove', 'updatedAt']))
+            ||
+            // Guest submitting only their own move
+            (request.auth.uid == resource.data.guestUid
+              && resource.data.status in ['innings1', 'innings2']
+              && resource.data.guestMove == 0
+              && request.resource.data.guestMove >= 1
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['guestMove', 'updatedAt']))
+            ||
+            // Exact Hand Cricket delivery resolution bound to hostMove vs guestMove
+            ((request.auth.uid in resource.data.participantIds)
+              && resource.data.status in ['innings1', 'innings2']
+              && resource.data.hostMove > 0
+              && resource.data.guestMove > 0
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'hostMove', 'guestMove', 'roundNumber',
+                'innings1Runs', 'innings1Wickets', 'innings1Balls',
+                'innings2Runs', 'innings2Wickets', 'innings2Balls',
+                'targetRuns', 'currentInnings', 'currentBattingUid',
+                'status', 'winnerUid', 'winnerName', 'lastBallEvent', 'updatedAt'
+              ])
+              && request.resource.data.hostMove == 0
+              && request.resource.data.guestMove == 0
+              && request.resource.data.roundNumber == resource.data.roundNumber + 1
+              && ((resource.data.currentInnings == 1
+                    && request.resource.data.innings2Runs == 0
+                    && request.resource.data.innings2Wickets == 0
+                    && request.resource.data.innings2Balls == 0
+                    && request.resource.data.innings1Balls == resource.data.innings1Balls + 1
+                    && isExactDeliveryOutcome(
+                        resource.data.innings1Runs, resource.data.innings1Wickets,
+                        request.resource.data.innings1Runs, request.resource.data.innings1Wickets,
+                        resource.data.hostMove, resource.data.guestMove,
+                        resource.data.currentBattingUid == resource.data.hostUid)
+                    && ((request.resource.data.innings1Wickets < resource.data.totalWickets
+                          && request.resource.data.innings1Balls < resource.data.totalOvers * 6
+                          && request.resource.data.currentInnings == 1
+                          && request.resource.data.status == 'innings1'
+                          && request.resource.data.targetRuns == 0
+                          && request.resource.data.currentBattingUid == resource.data.currentBattingUid)
+                        || ((request.resource.data.innings1Wickets == resource.data.totalWickets
+                              || request.resource.data.innings1Balls == resource.data.totalOvers * 6)
+                          && request.resource.data.currentInnings == 2
+                          && request.resource.data.status == 'innings2'
+                          && request.resource.data.targetRuns == request.resource.data.innings1Runs + 1
+                          && request.resource.data.currentBattingUid != resource.data.currentBattingUid
+                          && request.resource.data.currentBattingUid in resource.data.participantIds))
+                    && request.resource.data.get('winnerUid', '') == ''
+                    && request.resource.data.get('winnerName', '') == '')
+                  || (resource.data.currentInnings == 2
+                    && request.resource.data.currentInnings == 2
+                    && request.resource.data.innings1Runs == resource.data.innings1Runs
+                    && request.resource.data.innings1Wickets == resource.data.innings1Wickets
+                    && request.resource.data.innings1Balls == resource.data.innings1Balls
+                    && request.resource.data.targetRuns == resource.data.targetRuns
+                    && request.resource.data.currentBattingUid == resource.data.currentBattingUid
+                    && request.resource.data.innings2Balls == resource.data.innings2Balls + 1
+                    && isExactDeliveryOutcome(
+                        resource.data.innings2Runs, resource.data.innings2Wickets,
+                        request.resource.data.innings2Runs, request.resource.data.innings2Wickets,
+                        resource.data.hostMove, resource.data.guestMove,
+                        resource.data.currentBattingUid == resource.data.hostUid)
+                    && ((request.resource.data.innings2Runs < request.resource.data.targetRuns
+                          && request.resource.data.innings2Wickets < resource.data.totalWickets
+                          && request.resource.data.innings2Balls < resource.data.totalOvers * 6
+                          && request.resource.data.status == 'innings2'
+                          && request.resource.data.get('winnerUid', '') == ''
+                          && request.resource.data.get('winnerName', '') == '')
+                        || ((request.resource.data.innings2Runs >= request.resource.data.targetRuns
+                              || request.resource.data.innings2Wickets == resource.data.totalWickets
+                              || request.resource.data.innings2Balls == resource.data.totalOvers * 6)
+                          && request.resource.data.status == 'completed'
+                          && ((request.resource.data.innings2Runs > resource.data.innings1Runs
+                                && request.resource.data.winnerUid == resource.data.currentBattingUid
+                                && ((request.resource.data.winnerUid == resource.data.hostUid && request.resource.data.get('winnerName', '') == resource.data.hostName)
+                                    || (request.resource.data.winnerUid == resource.data.guestUid && request.resource.data.get('winnerName', '') == resource.data.get('guestName', ''))))
+                              || (request.resource.data.innings2Runs < resource.data.innings1Runs
+                                && request.resource.data.winnerUid != resource.data.currentBattingUid
+                                && request.resource.data.winnerUid in resource.data.participantIds
+                                && ((request.resource.data.winnerUid == resource.data.hostUid && request.resource.data.get('winnerName', '') == resource.data.hostName)
+                                    || (request.resource.data.winnerUid == resource.data.guestUid && request.resource.data.get('winnerName', '') == resource.data.get('guestName', ''))))
+                              || (request.resource.data.innings2Runs == resource.data.innings1Runs
+                                && request.resource.data.get('winnerUid', '') == ''
+                                && request.resource.data.get('winnerName', '') in ['', 'Tie'])))))))
+            ||
+            // Participant forfeiting / abandoning (must award win to opponent when guest is present)
+            ((request.auth.uid in resource.data.participantIds)
+              && request.resource.data.status == 'abandoned'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'winnerUid', 'lastBallEvent', 'updatedAt'])
+              && request.resource.data.get('winnerUid', '') != request.auth.uid
+              && ((resource.data.guestUid == '' && request.resource.data.get('winnerUid', '') == '')
+                  || (resource.data.guestUid != ''
+                      && request.resource.data.get('winnerUid', '') in resource.data.participantIds)))
+          ))
+        );
+      allow delete: if isAuthenticated()
+        && resource.data.hostUid == request.auth.uid
+        && resource.data.status == 'waiting';
+
+      match /messages/{messageId} {
+        allow get, list: if isAuthenticated()
+          && exists(/databases/$(database)/documents/matches/$(matchId))
+          && request.auth.uid in get(/databases/$(database)/documents/matches/$(matchId)).data.participantIds;
+        allow create: if isAuthenticated()
+          && exists(/databases/$(database)/documents/matches/$(matchId))
+          && request.auth.uid in get(/databases/$(database)/documents/matches/$(matchId)).data.participantIds
+          && isValidChatMessage(request.resource.data, messageId);
+        allow update, delete: if false;
+      }
+    }
+
+    // ---- IMMUTABLE MATCH HISTORY (NO SOLO ABANDONED TIES) ----
+    match /match_history/{recordId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isAuthenticated()
+        && isValidMatchHistory(request.resource.data, recordId)
+        && (request.resource.data.mode == 'computer'
+            || (exists(/databases/$(database)/documents/matches/$(request.resource.data.matchId))
+                && request.auth.uid in get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.participantIds
+                && get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.status in ['completed', 'abandoned']
+                && get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.mode == request.resource.data.mode
+                && request.resource.data.ballsFaced <= get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.totalOvers * 6
+                && request.resource.data.runsScored <= get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.totalOvers * 36
+                && request.resource.data.opponentScore <= get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.totalOvers * 36
+                && ((request.resource.data.result == 'won' && get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.get('winnerUid', '') == request.auth.uid)
+                    || (request.resource.data.result == 'lost'
+                        && get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.get('winnerUid', '') != ''
+                        && get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.get('winnerUid', '') != request.auth.uid)
+                    || (request.resource.data.result == 'tied'
+                        && get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.status == 'completed'
+                        && get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.guestUid != ''
+                        && get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.get('winnerUid', '') == ''))));
+      allow update, delete: if false;
+    }
+
+    // ---- MATCH INVITES & WRITE-ONLY JOIN CLAIMS ----
+    match /match_invites/{inviteCode} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isAuthenticated()
+        && hasRequiredFields(['inviteCode', 'matchId', 'hostUid', 'hostName', 'totalOvers', 'totalWickets', 'mode', 'matchCreatedAt', 'createdAt'])
+        && hasOnlyAllowedFields(['inviteCode', 'matchId', 'hostUid', 'hostName', 'totalOvers', 'totalWickets', 'mode', 'matchCreatedAt', 'createdAt'])
+        && request.resource.data.inviteCode == inviteCode
+        && inviteCode.matches("^[A-Z0-9]{8,12}$")
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.matchId is string && request.resource.data.matchId.size() >= 1 && request.resource.data.matchId.size() <= 128
+        && existsAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId))
+        && getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.hostUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.status == 'waiting'
+        && getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.get('inviteCode', '') == inviteCode
+        && getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.hostName == request.resource.data.hostName
+        && getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.totalOvers == request.resource.data.totalOvers
+        && getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.totalWickets == request.resource.data.totalWickets
+        && getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.mode == request.resource.data.mode
+        && getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.createdAt == request.resource.data.matchCreatedAt
+        && request.resource.data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.hostUid == request.auth.uid;
+    }
+
+    match /match_join_claims/{claimId} {
+      allow get, list, update, delete: if false;
+      allow create: if isAuthenticated()
+        && hasRequiredFields(['inviteCode', 'matchId', 'uid', 'createdAt'])
+        && hasOnlyAllowedFields(['inviteCode', 'matchId', 'uid', 'createdAt'])
+        && claimId == request.resource.data.inviteCode + '_' + request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.inviteCode.matches("^[A-Z0-9]{8,12}$")
+        && exists(/databases/$(database)/documents/match_invites/$(request.resource.data.inviteCode))
+        && get(/databases/$(database)/documents/match_invites/$(request.resource.data.inviteCode)).data.matchId == request.resource.data.matchId
+        && request.resource.data.createdAt == request.time;
+    }
+
+    // ---- TEAM INVITES & WRITE-ONLY JOIN CLAIMS (PATH-PROVES INVITECODE KNOWLEDGE) ----
+    match /team_invites/{inviteCode} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isAuthenticated()
+        && hasRequiredFields(['inviteCode', 'teamId', 'ownerUid', 'teamName', 'createdAt'])
+        && hasOnlyAllowedFields(['inviteCode', 'teamId', 'ownerUid', 'teamName', 'createdAt'])
+        && request.resource.data.inviteCode == inviteCode
+        && inviteCode.matches("^[A-Z0-9]{8,12}$")
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.teamId is string && request.resource.data.teamId.size() >= 1 && request.resource.data.teamId.size() <= 128
+        && request.resource.data.teamName is string && hasVisibleText(request.resource.data.teamName) && request.resource.data.teamName.size() <= 50
+        && existsAfter(/databases/$(database)/documents/teams/$(request.resource.data.teamId))
+        && getAfter(/databases/$(database)/documents/teams/$(request.resource.data.teamId)).data.ownerUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/teams/$(request.resource.data.teamId)).data.inviteCode == inviteCode
+        && getAfter(/databases/$(database)/documents/teams/$(request.resource.data.teamId)).data.name == request.resource.data.teamName
+        && request.resource.data.createdAt == request.time;
+      allow update: if isAuthenticated()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['teamName'])
+        && existsAfter(/databases/$(database)/documents/teams/$(resource.data.teamId))
+        && request.resource.data.teamName == getAfter(/databases/$(database)/documents/teams/$(resource.data.teamId)).data.name;
+      allow delete: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
+    }
+
+    match /team_join_claims/{claimId} {
+      allow get, list, update, delete: if false;
+      allow create: if isAuthenticated()
+        && hasRequiredFields(['inviteCode', 'teamId', 'uid', 'createdAt'])
+        && hasOnlyAllowedFields(['inviteCode', 'teamId', 'uid', 'createdAt'])
+        && claimId == request.resource.data.inviteCode + '_' + request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.inviteCode.matches("^[A-Z0-9]{8,12}$")
+        && exists(/databases/$(database)/documents/team_invites/$(request.resource.data.inviteCode))
+        && get(/databases/$(database)/documents/team_invites/$(request.resource.data.inviteCode)).data.teamId == request.resource.data.teamId
+        && request.resource.data.createdAt == request.time;
+    }
+
+    // ---- TEAMS (MEMBER-ONLY READ, SINGLE-USE FRESH CLAIM + LIVE INVITE) ----
+    match /teams/{teamId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.ownerUid == request.auth.uid
+            || request.auth.uid in resource.data.memberIds);
+      allow create: if isAuthenticated()
+        && isValidTeam(request.resource.data)
+        && request.resource.data.teamId == teamId
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.captainUid == request.auth.uid
+        && request.resource.data.memberIds == [request.auth.uid]
+        && (!('memberNames' in request.resource.data)
+            || (request.resource.data.memberNames.keys().hasOnly([request.auth.uid])
+                && (!(request.auth.uid in request.resource.data.memberNames)
+                    || matchesProfileName(request.resource.data.memberNames[request.auth.uid]))))
+        && request.resource.data.matchesPlayed == 0
+        && request.resource.data.wins == 0
+        && request.resource.data.losses == 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isAuthenticated()
+        && isValidTeam(request.resource.data)
+        && areImmutableFieldsUnchanged(['teamId', 'ownerUid', 'createdAt', 'matchesPlayed', 'wins', 'losses'])
+        && request.resource.data.updatedAt == request.time
+        && (
+          // Owner manages team info, captaincy, member removals, and inviteCode rotation
+          (resource.data.ownerUid == request.auth.uid
+            && request.auth.uid in request.resource.data.memberIds
+            && request.resource.data.captainUid in request.resource.data.memberIds
+            && resource.data.memberIds.toSet().hasAll(request.resource.data.memberIds))
+          ||
+          // Active captain (must still be a member) may update name/logo only
+          (resource.data.captainUid == request.auth.uid
+            && request.auth.uid in resource.data.memberIds
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'logoId', 'updatedAt']))
+          ||
+          // Live-invite + single-use fresh claim self-join (cannot replay revoked/old claims)
+          (!(request.auth.uid in resource.data.memberIds)
+            && areImmutableFieldsUnchanged(['inviteCode'])
+            && exists(/databases/$(database)/documents/team_invites/$(resource.data.inviteCode))
+            && get(/databases/$(database)/documents/team_invites/$(resource.data.inviteCode)).data.teamId == resource.data.teamId
+            && !exists(/databases/$(database)/documents/team_join_claims/$(resource.data.inviteCode + '_' + request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/team_join_claims/$(resource.data.inviteCode + '_' + request.auth.uid))
+            && getAfter(/databases/$(database)/documents/team_join_claims/$(resource.data.inviteCode + '_' + request.auth.uid)).data.teamId == resource.data.teamId
+            && getAfter(/databases/$(database)/documents/team_join_claims/$(resource.data.inviteCode + '_' + request.auth.uid)).data.createdAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'memberNames', 'updatedAt'])
+            && request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1
+            && request.resource.data.memberIds.toSet() == resource.data.memberIds.toSet().union([request.auth.uid].toSet())
+            && request.resource.data.get('memberNames', {}).diff(resource.data.get('memberNames', {})).affectedKeys().hasOnly([request.auth.uid])
+            && (!(request.auth.uid in request.resource.data.get('memberNames', {}))
+                || matchesProfileName(request.resource.data.get('memberNames', {})[request.auth.uid])))
+          ||
+          // Non-owner, non-captain member self-leave (removes own name key)
+          (request.auth.uid in resource.data.memberIds
+            && request.auth.uid != resource.data.ownerUid
+            && request.auth.uid != resource.data.captainUid
+            && areImmutableFieldsUnchanged(['inviteCode'])
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'memberNames', 'updatedAt'])
+            && request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1
+            && request.resource.data.memberIds.toSet() == resource.data.memberIds.toSet().difference([request.auth.uid].toSet())
+            && !(request.auth.uid in request.resource.data.get('memberNames', {}))
+            && request.resource.data.get('memberNames', {}).diff(resource.data.get('memberNames', {})).affectedKeys().hasOnly([request.auth.uid]))
+        );
+      allow delete: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get, list: if isAuthenticated()
+          && exists(/databases/$(database)/documents/teams/$(teamId))
+          && request.auth.uid in get(/databases/$(database)/documents/teams/$(teamId)).data.memberIds;
+        allow create: if isAuthenticated()
+          && exists(/databases/$(database)/documents/teams/$(teamId))
+          && request.auth.uid in get(/databases/$(database)/documents/teams/$(teamId)).data.memberIds
+          && isValidChatMessage(request.resource.data, messageId);
+        allow update, delete: if false;
+      }
+    }
+
+    // ---- TOURNAMENT INVITES & WRITE-ONLY JOIN CLAIMS ----
+    match /tournament_invites/{inviteCode} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isAuthenticated()
+        && hasRequiredFields(['inviteCode', 'tournamentId', 'ownerUid', 'createdAt'])
+        && hasOnlyAllowedFields(['inviteCode', 'tournamentId', 'ownerUid', 'createdAt'])
+        && request.resource.data.inviteCode == inviteCode
+        && inviteCode.matches("^[A-Z0-9]{8,12}$")
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.tournamentId is string && request.resource.data.tournamentId.size() >= 1 && request.resource.data.tournamentId.size() <= 128
+        && existsAfter(/databases/$(database)/documents/tournaments/$(request.resource.data.tournamentId))
+        && getAfter(/databases/$(database)/documents/tournaments/$(request.resource.data.tournamentId)).data.ownerUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/tournaments/$(request.resource.data.tournamentId)).data.get('inviteCode', '') == inviteCode
+        && request.resource.data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
+    }
+
+    match /tournament_join_claims/{claimId} {
+      allow get, list, update, delete: if false;
+      allow create: if isAuthenticated()
+        && hasRequiredFields(['inviteCode', 'tournamentId', 'uid', 'createdAt'])
+        && hasOnlyAllowedFields(['inviteCode', 'tournamentId', 'uid', 'createdAt'])
+        && claimId == request.resource.data.inviteCode + '_' + request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.inviteCode.matches("^[A-Z0-9]{8,12}$")
+        && exists(/databases/$(database)/documents/tournament_invites/$(request.resource.data.inviteCode))
+        && get(/databases/$(database)/documents/tournament_invites/$(request.resource.data.inviteCode)).data.tournamentId == request.resource.data.tournamentId
+        && request.resource.data.createdAt == request.time;
+    }
+
+    // ---- BCC & TEAM TOURNAMENTS (LIVE INVITE + SINGLE-USE FRESH CLAIM) ----
+    match /tournaments/{tournamentId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.ownerUid == request.auth.uid
+            || request.auth.uid in resource.data.participantUids);
+      allow create: if isAuthenticated()
+        && isValidTournament(request.resource.data)
+        && request.resource.data.tournamentId == tournamentId
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.participantUids == [request.auth.uid]
+        && request.resource.data.status in ['setup', 'group']
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isAuthenticated()
+        && isValidTournament(request.resource.data)
+        && resource.data.status != 'completed'
+        && areImmutableFieldsUnchanged(['tournamentId', 'ownerUid', 'type', 'createdAt'])
+        && request.resource.data.updatedAt == request.time
+        && (
+          (resource.data.ownerUid == request.auth.uid
+            && isForwardTournamentStatus(resource.data.status, request.resource.data.status)
+            && request.auth.uid in request.resource.data.participantUids
+            && resource.data.participantUids.toSet().hasAll(request.resource.data.participantUids))
+          ||
+          // Live-invite + single-use fresh claim self-join (cannot replay revoked/old claims)
+          (!(request.auth.uid in resource.data.participantUids)
+            && areImmutableFieldsUnchanged(['inviteCode'])
+            && resource.data.get('inviteCode', '') != ''
+            && exists(/databases/$(database)/documents/tournament_invites/$(resource.data.get('inviteCode', '')))
+            && get(/databases/$(database)/documents/tournament_invites/$(resource.data.get('inviteCode', ''))).data.tournamentId == resource.data.tournamentId
+            && !exists(/databases/$(database)/documents/tournament_join_claims/$(resource.data.get('inviteCode', '') + '_' + request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/tournament_join_claims/$(resource.data.get('inviteCode', '') + '_' + request.auth.uid))
+            && getAfter(/databases/$(database)/documents/tournament_join_claims/$(resource.data.get('inviteCode', '') + '_' + request.auth.uid)).data.tournamentId == resource.data.tournamentId
+            && getAfter(/databases/$(database)/documents/tournament_join_claims/$(resource.data.get('inviteCode', '') + '_' + request.auth.uid)).data.createdAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantUids', 'updatedAt'])
+            && request.resource.data.participantUids.size() == resource.data.participantUids.size() + 1
+            && request.resource.data.participantUids.toSet() == resource.data.participantUids.toSet().union([request.auth.uid].toSet()))
+          ||
+          (request.auth.uid in resource.data.participantUids
+            && request.auth.uid != resource.data.ownerUid
+            && areImmutableFieldsUnchanged(['inviteCode'])
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantUids', 'updatedAt'])
+            && request.resource.data.participantUids.size() == resource.data.participantUids.size() - 1
+            && request.resource.data.participantUids.toSet() == resource.data.participantUids.toSet().difference([request.auth.uid].toSet()))
+        );
+      allow delete: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
+    }
+
+    // ---- NOTIFICATIONS & INVITES ----
+    match /notifications/{notificationId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.recipientUid == request.auth.uid
+            || resource.data.senderUid == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidNotification(request.resource.data)
+        && request.resource.data.notificationId == notificationId
+        && request.resource.data.senderUid == request.auth.uid
+        && request.resource.data.recipientUid != request.auth.uid
+        && hasVisibleText(request.resource.data.title)
+        && hasVisibleText(request.resource.data.body)
+        && exists(/databases/$(database)/documents/users/$(request.resource.data.recipientUid))
+        && (!('senderName' in request.resource.data) || matchesProfileName(request.resource.data.senderName))
+        && request.resource.data.type in ['match_invite', 'team_invite', 'tournament_invite']
+        && isAuthorizedInviteTarget(request.resource.data.type, request.resource.data.get('targetId', ''))
+        && request.resource.data.status == 'pending'
+        && request.resource.data.isRead == false
+        && request.resource.data.createdAt == request.time
+        && (!exists(/databases/$(database)/documents/users_private/$(request.resource.data.recipientUid))
+            || !(request.auth.uid in get(/databases/$(database)/documents/users_private/$(request.resource.data.recipientUid)).data.get('blockedUserIds', [])));
+      allow update: if isAuthenticated()
+        && resource.data.recipientUid == request.auth.uid
+        && isValidNotification(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'status'])
+        && (request.resource.data.status == resource.data.status
+            || (resource.data.status == 'pending' && request.resource.data.status in ['accepted', 'declined']));
+      allow delete: if isAuthenticated() && resource.data.recipientUid == request.auth.uid;
+    }
+
+    // ---- MODERATION REPORTS (WRITE-ONLY FROM CLIENT) ----
+    match /reports/{reportId} {
+      allow get, list, update, delete: if false;
+      allow create: if isAuthenticated()
+        && hasRequiredFields(['reportId', 'reporterUid', 'reportedUid', 'reason', 'createdAt'])
+        && hasOnlyAllowedFields(['reportId', 'reporterUid', 'reportedUid', 'matchId', 'reason', 'createdAt'])
+        && request.resource.data.reportId == reportId
+        && request.resource.data.reportId is string && request.resource.data.reportId.size() <= 128
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.reportedUid is string && request.resource.data.reportedUid.size() <= 128
+        && request.resource.data.reportedUid != request.auth.uid
+        && exists(/databases/$(database)/documents/users/$(request.resource.data.reportedUid))
+        && (!('matchId' in request.resource.data)
+            || request.resource.data.matchId == ''
+            || (request.resource.data.matchId is string
+                && request.resource.data.matchId.size() <= 128
+                && exists(/databases/$(database)/documents/matches/$(request.resource.data.matchId))
+                && request.auth.uid in get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.participantIds
+                && request.resource.data.reportedUid in get(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.participantIds))
+        && request.resource.data.reason is string && hasVisibleText(request.resource.data.reason) && request.resource.data.reason.size() >= 3 && request.resource.data.reason.size() <= 300
+        && request.resource.data.createdAt == request.time;
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

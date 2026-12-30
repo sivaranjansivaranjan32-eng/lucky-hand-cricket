@@ -1,0 +1,1030 @@
+import 'dart:convert';
+import 'dart:math';
+import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../data/commentary_catalog.dart';
+import '../models/commentary_models.dart';
+import '../models/match_models.dart';
+import '../models/team_models.dart';
+import '../models/tournament_models.dart';
+import '../models/user_profile.dart';
+import 'accessibility_service.dart';
+import 'commentary_service.dart';
+import 'firebase_auth_service.dart';
+import 'firestore_service.dart';
+
+enum AppStage {
+  loading,
+  auth,
+  googleConfirm,
+  profileSetup,
+  accessibilitySetup,
+  dashboard,
+}
+
+class AppState extends ChangeNotifier {
+  final FirebaseAuthService authService = FirebaseAuthService();
+  final FirestoreService firestore = FirestoreService();
+  final CommentaryService commentary = CommentaryService();
+  final AccessibilityService accessibility = AccessibilityService();
+
+  AppStage stage = AppStage.loading;
+  bool isBusy = false;
+  String? errorMessage;
+
+  AuthSession? session;
+  PendingGoogleAccount? pendingGoogle;
+  UserProfile? profile;
+  UserPrivateSettings? privateSettings;
+
+  List<MatchHistoryRecord> matchHistory = [];
+  List<CricketTeam> myTeams = [];
+  List<BccTournament> myTournaments = [];
+  List<AppNotification> notifications = [];
+
+  int get unreadNotificationCount =>
+      notifications.where((n) => !n.isRead).length;
+
+  bool get isVisuallyImpaired => privateSettings?.isVisuallyImpaired ?? false;
+  double get textScaleFactor => privateSettings?.textScaleFactor ?? 1.0;
+
+  static const String _viPrefKey = 'lhc_vi_mode_local';
+  static const String _scalePrefKey = 'lhc_text_scale_local';
+  static const String _setupDonePrefix = 'lhc_setup_done_';
+
+  Future<void> initialize() async {
+    stage = AppStage.loading;
+    notifyListeners();
+
+    final prefs = await SharedPreferences.getInstance();
+    final localVi = prefs.getBool(_viPrefKey) ?? false;
+    accessibility.configure(visuallyImpaired: localVi, audioFeedback: true);
+
+    try {
+      final restored = await authService.restoreSession();
+      if (restored != null) {
+        session = restored;
+        await _loadUserData();
+        final setupDone = prefs.getBool('$_setupDonePrefix${restored.uid}') ?? false;
+        if (profile == null) {
+          stage = AppStage.profileSetup;
+        } else if (!setupDone && privateSettings == null) {
+          stage = AppStage.accessibilitySetup;
+        } else {
+          stage = AppStage.dashboard;
+        }
+        if (stage == AppStage.dashboard) {
+          await refreshDashboardData();
+        }
+      } else {
+        stage = AppStage.auth;
+      }
+    } catch (_) {
+      stage = AppStage.auth;
+    }
+
+    if (privateSettings == null) {
+      accessibility.configure(visuallyImpaired: localVi, audioFeedback: true);
+    }
+    notifyListeners();
+  }
+
+  Future<String> _validIdToken() async {
+    final s = session;
+    if (s == null) throw const AuthException('Not signed in.');
+    if (s.isExpired) {
+      session = await authService.refreshSession(s);
+    }
+    return session!.idToken;
+  }
+
+  void clearError() {
+    errorMessage = null;
+    notifyListeners();
+  }
+
+  void _setError(Object e) {
+    errorMessage = e.toString().replaceFirst('Exception: ', '');
+    notifyListeners();
+  }
+
+  // ---------------- AUTH FLOW ----------------
+
+  Future<void> startGoogleSignIn() async {
+    isBusy = true;
+    errorMessage = null;
+    notifyListeners();
+    try {
+      final account = await authService.pickGoogleAccount();
+      pendingGoogle = account;
+      stage = AppStage.googleConfirm;
+    } catch (e) {
+      _setError(e);
+    } finally {
+      isBusy = false;
+      notifyListeners();
+    }
+  }
+
+  void cancelGoogleConfirm() {
+    pendingGoogle = null;
+    stage = AppStage.auth;
+    notifyListeners();
+  }
+
+  Future<void> confirmGoogleSignIn() async {
+    final pending = pendingGoogle;
+    if (pending == null) return;
+    isBusy = true;
+    errorMessage = null;
+    notifyListeners();
+    try {
+      session = await authService.completeGoogleSignIn(pending);
+      pendingGoogle = null;
+      await _afterAuthSuccess();
+    } catch (e) {
+      _setError(e);
+    } finally {
+      isBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> signInWithEmail(String email, String password) async {
+    isBusy = true;
+    errorMessage = null;
+    notifyListeners();
+    try {
+      session = await authService.signInWithEmail(email: email, password: password);
+      await _afterAuthSuccess();
+    } catch (e) {
+      _setError(e);
+    } finally {
+      isBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> registerWithEmail({
+    required String email,
+    required String password,
+    required String displayName,
+  }) async {
+    isBusy = true;
+    errorMessage = null;
+    notifyListeners();
+    try {
+      session = await authService.signUpWithEmail(
+        email: email,
+        password: password,
+        displayName: displayName,
+      );
+      await _afterAuthSuccess();
+      return true;
+    } catch (e) {
+      _setError(e);
+      return false;
+    } finally {
+      isBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String> sendPasswordReset(String email) async {
+    try {
+      await authService.sendPasswordReset(email);
+      return 'Password reset email sent to $email.';
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  Future<String> resendVerificationEmail() async {
+    try {
+      final token = await _validIdToken();
+      await authService.sendVerificationEmail(token);
+      return 'Verification email sent! Please check your inbox.';
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  Future<bool> refreshEmailVerified() async {
+    try {
+      final token = await _validIdToken();
+      final info = await authService.lookupAccount(token);
+      final verified = info['emailVerified'] == true;
+      session = session?.copyWith(emailVerified: verified);
+      if (session != null) await authService.saveSession(session!);
+      notifyListeners();
+      return verified;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _afterAuthSuccess() async {
+    await _loadUserData();
+    final prefs = await SharedPreferences.getInstance();
+    final done = prefs.getBool('$_setupDonePrefix${session!.uid}') ?? false;
+    if (profile == null) {
+      stage = AppStage.profileSetup;
+    } else if (!done) {
+      stage = AppStage.accessibilitySetup;
+    } else {
+      stage = AppStage.dashboard;
+      await refreshDashboardData();
+    }
+  }
+
+  Future<void> completeProfileSetup({
+    required String displayName,
+    required String avatarId,
+  }) async {
+    final s = session;
+    if (s == null) return;
+    isBusy = true;
+    errorMessage = null;
+    notifyListeners();
+    try {
+      final token = await _validIdToken();
+      // Initialize lastUsernameChangedAt 25 hours in the past on first creation?
+      // Security rule locks lastUsernameChangedAt to request.time on create,
+      // so users pick their initial username right here on setup.
+      final now = DateTime.now().toUtc();
+      final newProfile = UserProfile(
+        uid: s.uid,
+        displayName: displayName.trim(),
+        avatarId: avatarId,
+        role: 'user',
+        isOnline: true,
+        lastUsernameChangedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      await firestore.setDocument(
+        idToken: token,
+        path: 'users/${s.uid}',
+        data: newProfile.toMap(),
+        serverTimestampFields: ['lastUsernameChangedAt', 'createdAt', 'updatedAt'],
+      );
+      try {
+        await authService.updateDisplayName(token, displayName.trim());
+      } catch (_) {}
+
+      profile = newProfile;
+      session = s.copyWith(displayName: displayName.trim());
+      await authService.saveSession(session!);
+      stage = AppStage.accessibilitySetup;
+    } catch (e) {
+      _setError(e);
+    } finally {
+      isBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> completeAccessibilitySetup({
+    required bool visuallyImpaired,
+  }) async {
+    final s = session;
+    if (s == null) return;
+    isBusy = true;
+    errorMessage = null;
+    notifyListeners();
+    try {
+      final token = await _validIdToken();
+      final now = DateTime.now().toUtc();
+      final existing = privateSettings;
+      final defaultComms = CommentaryCatalog.defaultIdsForLanguage(CommentaryLanguage.tamil);
+      final updated = (existing ??
+              UserPrivateSettings(
+                uid: s.uid,
+                email: s.email,
+                selectedCommentators: defaultComms,
+                updatedAt: now,
+              ))
+          .copyWith(
+        isVisuallyImpaired: visuallyImpaired,
+        textScaleFactor: visuallyImpaired ? 1.15 : 1.0,
+        audioFeedbackEnabled: true,
+        updatedAt: now,
+      );
+
+      await firestore.setDocument(
+        idToken: token,
+        path: 'users_private/${s.uid}',
+        data: updated.toMap(),
+        serverTimestampFields: ['updatedAt'],
+      );
+
+      privateSettings = updated;
+      _applyLocalServices();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_viPrefKey, visuallyImpaired);
+      await prefs.setDouble(_scalePrefKey, updated.textScaleFactor);
+      await prefs.setBool('$_setupDonePrefix${s.uid}', true);
+
+      stage = AppStage.dashboard;
+      await refreshDashboardData();
+    } catch (e) {
+      _setError(e);
+    } finally {
+      isBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> logout() async {
+    await commentary.stop();
+    await authService.clearSession();
+    session = null;
+    profile = null;
+    privateSettings = null;
+    matchHistory = [];
+    myTeams = [];
+    myTournaments = [];
+    notifications = [];
+    stage = AppStage.auth;
+    notifyListeners();
+  }
+
+  // ---------------- LOAD & SYNC DATA ----------------
+
+  Future<void> _loadUserData() async {
+    final s = session;
+    if (s == null) return;
+    final token = await _validIdToken();
+
+    try {
+      final pubDoc = await firestore.getDocument(idToken: token, path: 'users/${s.uid}');
+      if (pubDoc != null) {
+        profile = UserProfile.fromMap(pubDoc.data);
+      }
+    } catch (_) {}
+
+    try {
+      final privDoc =
+          await firestore.getDocument(idToken: token, path: 'users_private/${s.uid}');
+      if (privDoc != null) {
+        privateSettings = UserPrivateSettings.fromMap(privDoc.data);
+        _applyLocalServices();
+      }
+    } catch (_) {}
+  }
+
+  void _applyLocalServices() {
+    final ps = privateSettings;
+    if (ps == null) return;
+    accessibility.configure(
+      visuallyImpaired: ps.isVisuallyImpaired,
+      audioFeedback: ps.audioFeedbackEnabled,
+    );
+    commentary.applySettings(
+      enabled: ps.commentaryEnabled,
+      languageCode: ps.commentaryLanguage,
+      selectedIds: ps.selectedCommentators,
+      volume: ps.commentaryVolume,
+      speed: ps.commentarySpeed,
+      aiEndpoint: ps.aiCommentaryEndpoint,
+    );
+  }
+
+  Future<void> refreshDashboardData() async {
+    if (session == null) return;
+    await Future.wait([
+      _loadUserData(),
+      loadMatchHistory(),
+      loadMyTeams(),
+      loadMyTournaments(),
+      loadNotifications(),
+    ]);
+    notifyListeners();
+  }
+
+  Future<void> loadMatchHistory() async {
+    final s = session;
+    if (s == null) return;
+    try {
+      final token = await _validIdToken();
+      final docs = await firestore.queryCollection(
+        idToken: token,
+        collectionId: 'match_history',
+        whereField: 'ownerUid',
+        whereValue: s.uid,
+        limit: 50,
+      );
+      matchHistory = docs.map((d) => MatchHistoryRecord.fromMap(d.data)).toList()
+        ..sort((a, b) => b.playedAt.compareTo(a.playedAt));
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> loadMyTeams() async {
+    final s = session;
+    if (s == null) return;
+    try {
+      final token = await _validIdToken();
+      final docs = await firestore.queryCollection(
+        idToken: token,
+        collectionId: 'teams',
+        whereField: 'memberIds',
+        whereOp: 'ARRAY_CONTAINS',
+        whereValue: s.uid,
+        limit: 25,
+      );
+      myTeams = docs.map((d) => CricketTeam.fromMap(d.data)).toList();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> loadMyTournaments() async {
+    final s = session;
+    if (s == null) return;
+    try {
+      final token = await _validIdToken();
+      final docs = await firestore.queryCollection(
+        idToken: token,
+        collectionId: 'tournaments',
+        whereField: 'participantUids',
+        whereOp: 'ARRAY_CONTAINS',
+        whereValue: s.uid,
+        limit: 25,
+      );
+      myTournaments = docs.map((d) => BccTournament.fromMap(d.data)).toList()
+        ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> loadNotifications() async {
+    final s = session;
+    if (s == null) return;
+    try {
+      final token = await _validIdToken();
+      final docs = await firestore.queryCollection(
+        idToken: token,
+        collectionId: 'notifications',
+        whereField: 'recipientUid',
+        whereValue: s.uid,
+        limit: 30,
+      );
+      notifications = docs.map((d) => AppNotification.fromMap(d.data)).toList()
+        ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  // ---------------- PROFILE MANAGEMENT (24H RULE) ----------------
+
+  Future<String?> updateProfile({
+    String? newDisplayName,
+    String? newAvatarId,
+  }) async {
+    final p = profile;
+    final s = session;
+    if (p == null || s == null) return 'Not signed in.';
+
+    final nameChanged = newDisplayName != null &&
+        newDisplayName.trim().isNotEmpty &&
+        newDisplayName.trim() != p.displayName;
+
+    if (nameChanged && !p.canChangeUsername) {
+      final rem = p.usernameChangeCooldownRemaining;
+      return 'You can change your username again after the 24-hour waiting period. '
+          'Remaining: ${_formatDuration(rem)}.';
+    }
+
+    try {
+      final token = await _validIdToken();
+      final payload = <String, dynamic>{
+        if (nameChanged) 'displayName': newDisplayName.trim(),
+        if (newAvatarId != null) 'avatarId': newAvatarId,
+      };
+      if (payload.isEmpty) return null;
+
+      await firestore.updateDocument(
+        idToken: token,
+        path: 'users/${s.uid}',
+        data: payload,
+        serverTimestampFields: [
+          'updatedAt',
+          if (nameChanged) 'lastUsernameChangedAt',
+        ],
+      );
+      if (nameChanged) {
+        try {
+          await authService.updateDisplayName(token, newDisplayName.trim());
+        } catch (_) {}
+      }
+      await _loadUserData();
+      notifyListeners();
+      return null;
+    } on FirestoreException catch (e) {
+      if (e.statusCode == 403) {
+        return 'Backend rejected this change: You can change your username again after the 24-hour waiting period.';
+      }
+      return e.message;
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  String _formatDuration(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60);
+    final sec = d.inSeconds.remainder(60);
+    return '${h.toString().padLeft(2, '0')}h ${m.toString().padLeft(2, '0')}m ${sec.toString().padLeft(2, '0')}s';
+  }
+
+  // ---------------- SETTINGS ----------------
+
+  Future<void> savePrivateSettings(UserPrivateSettings updated) async {
+    privateSettings = updated;
+    _applyLocalServices();
+    notifyListeners();
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_viPrefKey, updated.isVisuallyImpaired);
+    await prefs.setDouble(_scalePrefKey, updated.textScaleFactor);
+
+    final s = session;
+    if (s == null) return;
+    try {
+      final token = await _validIdToken();
+      await firestore.setDocument(
+        idToken: token,
+        path: 'users_private/${s.uid}',
+        data: updated.toMap(),
+        serverTimestampFields: ['updatedAt'],
+      );
+    } catch (_) {}
+  }
+
+  Future<void> blockUser(String targetUid) async {
+    final ps = privateSettings;
+    if (ps == null || targetUid.isEmpty) return;
+    if (ps.blockedUserIds.contains(targetUid)) return;
+    await savePrivateSettings(
+      ps.copyWith(blockedUserIds: [...ps.blockedUserIds, targetUid]),
+    );
+  }
+
+  Future<String?> reportUser({
+    required String reportedUid,
+    required String matchId,
+    required String reason,
+  }) async {
+    final s = session;
+    if (s == null) return 'Sign in required.';
+    try {
+      final token = await _validIdToken();
+      final id = 'rep_${DateTime.now().millisecondsSinceEpoch}_${_shortRand()}';
+      await firestore.setDocument(
+        idToken: token,
+        path: 'reports/$id',
+        data: {
+          'reportId': id,
+          'reporterUid': s.uid,
+          'reportedUid': reportedUid,
+          'matchId': matchId,
+          'reason': reason.trim().substring(0, min(reason.trim().length, 290)),
+          'createdAt': DateTime.now().toUtc(),
+        },
+        createOnly: true,
+        serverTimestampFields: ['createdAt'],
+      );
+      return null;
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  // ---------------- RECORD COMPLETED MATCH STATS ----------------
+
+  /// Saves an immutable match history record (deterministic ID prevents duplicates!)
+  /// and updates career statistics in Firestore.
+  Future<void> recordCompletedMatch({
+    required String matchId,
+    required GameMode mode,
+    required String opponentName,
+    required String result, // 'won' | 'lost' | 'tied'
+    required int runsScored,
+    required int fours,
+    required int sixes,
+    required int wicketsTaken,
+    required int ballsFaced,
+    required int opponentScore,
+    required String oversPlayed,
+    String tournamentName = '',
+  }) async {
+    final s = session;
+    final p = profile;
+    if (s == null || p == null) return;
+
+    final recordId = '${matchId}_${s.uid}';
+    final record = MatchHistoryRecord(
+      recordId: recordId,
+      ownerUid: s.uid,
+      matchId: matchId,
+      mode: mode.key,
+      opponentName: opponentName,
+      result: result,
+      runsScored: runsScored,
+      fours: fours,
+      sixes: sixes,
+      wicketsTaken: wicketsTaken,
+      ballsFaced: ballsFaced,
+      opponentScore: opponentScore,
+      oversPlayed: oversPlayed,
+      tournamentName: tournamentName,
+      playedAt: DateTime.now().toUtc(),
+    );
+
+    try {
+      final token = await _validIdToken();
+      // Deterministic doc ID with createOnly guarantees no duplicate stats!
+      await firestore.setDocument(
+        idToken: token,
+        path: 'match_history/$recordId',
+        data: record.toMap(),
+        createOnly: true,
+        serverTimestampFields: ['playedAt'],
+      );
+
+      final isFifty = runsScored >= 50 && runsScored < 100 ? 1 : 0;
+      final isHundred = runsScored >= 100 ? 1 : 0;
+
+      final updatedStats = {
+        'matchesPlayed': p.matchesPlayed + 1,
+        'matchesWon': p.matchesWon + (result == 'won' ? 1 : 0),
+        'matchesLost': p.matchesLost + (result == 'lost' ? 1 : 0),
+        'runsScored': p.runsScored + runsScored,
+        'fours': p.fours + fours,
+        'sixes': p.sixes + sixes,
+        'fifties': p.fifties + isFifty,
+        'hundreds': p.hundreds + isHundred,
+        'wickets': p.wickets + wicketsTaken,
+        'highestScore': max(p.highestScore, runsScored),
+      };
+
+      await firestore.updateDocument(
+        idToken: token,
+        path: 'users/${s.uid}',
+        data: updatedStats,
+        serverTimestampFields: ['updatedAt'],
+      );
+
+      profile = p.copyWith(
+        matchesPlayed: updatedStats['matchesPlayed'],
+        matchesWon: updatedStats['matchesWon'],
+        matchesLost: updatedStats['matchesLost'],
+        runsScored: updatedStats['runsScored'],
+        fours: updatedStats['fours'],
+        sixes: updatedStats['sixes'],
+        fifties: updatedStats['fifties'],
+        hundreds: updatedStats['hundreds'],
+        wickets: updatedStats['wickets'],
+        highestScore: updatedStats['highestScore'],
+      );
+      matchHistory.insert(0, record);
+      notifyListeners();
+    } on FirestoreException catch (e) {
+      // 409 ALREADY_EXISTS means this match was already recorded safely.
+      if (e.statusCode != 409) {
+        errorMessage = e.message;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  // ---------------- ONLINE 1V1 MATCHMAKING & SYNC ----------------
+
+  String _inviteCode() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    final r = Random();
+    return List.generate(8, (_) => chars[r.nextInt(chars.length)]).join();
+  }
+
+  String _shortRand() =>
+      base64Url.encode(List.generate(6, (_) => Random().nextInt(256))).replaceAll('=', '');
+
+  Future<OnlineMatch> createOnlineMatch({
+    required GameMode mode,
+    int totalOvers = 2,
+    int totalWickets = 3,
+    String teamAId = '',
+    String teamBId = '',
+    String tournamentId = '',
+  }) async {
+    final s = session!;
+    final p = profile!;
+    final token = await _validIdToken();
+    final matchId = 'match_${DateTime.now().millisecondsSinceEpoch}_${_shortRand()}';
+    final now = DateTime.now().toUtc();
+    final match = OnlineMatch(
+      matchId: matchId,
+      mode: mode.key,
+      status: 'waiting',
+      inviteCode: _inviteCode(),
+      hostUid: s.uid,
+      hostName: p.displayName,
+      guestUid: '',
+      guestName: '',
+      totalOvers: totalOvers,
+      totalWickets: totalWickets,
+      participantIds: [s.uid],
+      teamAId: teamAId,
+      teamBId: teamBId,
+      tournamentId: tournamentId,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await firestore.setDocument(
+      idToken: token,
+      path: 'matches/$matchId',
+      data: match.toMap(),
+      createOnly: true,
+      serverTimestampFields: ['createdAt', 'updatedAt'],
+    );
+    return match;
+  }
+
+  Future<List<OnlineMatch>> findWaitingMatches() async {
+    final token = await _validIdToken();
+    final docs = await firestore.queryCollection(
+      idToken: token,
+      collectionId: 'matches',
+      whereField: 'status',
+      whereValue: 'waiting',
+      limit: 20,
+    );
+    return docs
+        .map((d) => OnlineMatch.fromMap(d.data, updateTime: d.updateTime))
+        .where((m) => m.hostUid != session?.uid)
+        .toList();
+  }
+
+  Future<OnlineMatch?> findMatchByInviteCode(String code) async {
+    final token = await _validIdToken();
+    final docs = await firestore.queryCollection(
+      idToken: token,
+      collectionId: 'matches',
+      whereField: 'inviteCode',
+      whereValue: code.trim().toUpperCase(),
+      limit: 5,
+    );
+    if (docs.isEmpty) return null;
+    final d = docs.first;
+    return OnlineMatch.fromMap(d.data, updateTime: d.updateTime);
+  }
+
+  Future<OnlineMatch> joinOnlineMatch(OnlineMatch match) async {
+    final s = session!;
+    final p = profile!;
+    final token = await _validIdToken();
+    final participants = {...match.participantIds, s.uid}.toList();
+    final tossWinner = Random().nextBool() ? match.hostUid : s.uid;
+    await firestore.updateDocument(
+      idToken: token,
+      path: 'matches/${match.matchId}',
+      data: {
+        'guestUid': s.uid,
+        'guestName': p.displayName,
+        'participantIds': participants,
+        'status': 'toss',
+        'tossWinnerUid': tossWinner,
+      },
+      serverTimestampFields: ['updatedAt'],
+      expectedUpdateTime: match.updateTime,
+    );
+    final refreshed = await fetchMatch(match.matchId);
+    return refreshed!;
+  }
+
+  Future<OnlineMatch?> fetchMatch(String matchId) async {
+    final token = await _validIdToken();
+    final doc = await firestore.getDocument(idToken: token, path: 'matches/$matchId');
+    if (doc == null) return null;
+    return OnlineMatch.fromMap(doc.data, updateTime: doc.updateTime);
+  }
+
+  Future<void> updateMatchFields(
+    String matchId,
+    Map<String, dynamic> fields, {
+    String? expectedUpdateTime,
+  }) async {
+    final token = await _validIdToken();
+    await firestore.updateDocument(
+      idToken: token,
+      path: 'matches/$matchId',
+      data: fields,
+      serverTimestampFields: ['updatedAt'],
+      expectedUpdateTime: expectedUpdateTime,
+    );
+  }
+
+  // ---------------- IN-GAME & TEAM CHAT ----------------
+
+  Future<List<ChatMessage>> fetchMessages(String parentPath) async {
+    final token = await _validIdToken();
+    final docs = await firestore.queryCollection(
+      idToken: token,
+      collectionId: 'messages',
+      parentDocumentPath: parentPath,
+      limit: 50,
+    );
+    return docs.map((d) => ChatMessage.fromMap(d.data)).toList()
+      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  }
+
+  Future<void> sendMessage(String parentPath, String text) async {
+    final s = session!;
+    final p = profile!;
+    final token = await _validIdToken();
+    final msgId = 'msg_${DateTime.now().millisecondsSinceEpoch}_${_shortRand()}';
+    await firestore.setDocument(
+      idToken: token,
+      path: '$parentPath/messages/$msgId',
+      data: {
+        'messageId': msgId,
+        'senderUid': s.uid,
+        'senderName': p.displayName,
+        'text': text.trim(),
+        'isSystem': false,
+        'createdAt': DateTime.now().toUtc(),
+      },
+      createOnly: true,
+      serverTimestampFields: ['createdAt'],
+    );
+  }
+
+  // ---------------- TEAMS ----------------
+
+  Future<CricketTeam> createTeam({
+    required String name,
+    required String logoId,
+  }) async {
+    final s = session!;
+    final p = profile!;
+    final token = await _validIdToken();
+    final teamId = 'team_${DateTime.now().millisecondsSinceEpoch}_${_shortRand()}';
+    final now = DateTime.now().toUtc();
+    final team = CricketTeam(
+      teamId: teamId,
+      name: name.trim(),
+      logoId: logoId,
+      ownerUid: s.uid,
+      captainUid: s.uid,
+      inviteCode: _inviteCode(),
+      memberIds: [s.uid],
+      memberNames: {s.uid: p.displayName},
+      createdAt: now,
+      updatedAt: now,
+    );
+    await firestore.setDocument(
+      idToken: token,
+      path: 'teams/$teamId',
+      data: team.toMap(),
+      createOnly: true,
+      serverTimestampFields: ['createdAt', 'updatedAt'],
+    );
+    await firestore.setDocument(
+      idToken: token,
+      path: 'team_invites/${team.inviteCode}',
+      data: {
+        'inviteCode': team.inviteCode,
+        'teamId': teamId,
+        'ownerUid': s.uid,
+        'teamName': team.name,
+        'createdAt': now,
+      },
+      createOnly: true,
+      serverTimestampFields: ['createdAt'],
+    );
+    myTeams.insert(0, team);
+    notifyListeners();
+    return team;
+  }
+
+  Future<String?> joinTeamByCode(String code) async {
+    final s = session!;
+    final p = profile!;
+    try {
+      final token = await _validIdToken();
+      final upperCode = code.trim().toUpperCase();
+      final inviteDoc = await firestore.getDocument(
+        idToken: token,
+        path: 'team_invites/$upperCode',
+      );
+      if (inviteDoc == null) {
+        return 'No team found with invite code "$upperCode".';
+      }
+      final teamId = '${inviteDoc.data['teamId'] ?? ''}';
+      if (teamId.isEmpty) {
+        return 'Invalid invite code "$upperCode".';
+      }
+      // Note: Direct team reads are restricted to members for privacy.
+      // Invite-verified join uses Firestore field transform when authorized by backend.
+      final teamName = '${inviteDoc.data['teamName'] ?? 'Team'}';
+      final teamDoc = await firestore.getDocument(
+        idToken: token,
+        path: 'teams/$teamId',
+      );
+      if (teamDoc != null) {
+        final team = CricketTeam.fromMap(teamDoc.data);
+        if (team.memberIds.contains(s.uid)) {
+          return 'You are already in ${team.name}.';
+        }
+        final updatedMembers = [...team.memberIds, s.uid];
+        final updatedNames = Map<String, String>.from(team.memberNames)
+          ..[s.uid] = p.displayName;
+        await firestore.updateDocument(
+          idToken: token,
+          path: 'teams/$teamId',
+          data: {
+            'memberIds': updatedMembers,
+            'memberNames': updatedNames,
+          },
+          serverTimestampFields: ['updatedAt'],
+        );
+        await loadMyTeams();
+        return null;
+      }
+      return 'Invite verified for $teamName. Ask the team owner to approve or share the team via a Cloud Function join endpoint (see BACKEND_SETUP.md).';
+    } on FirestoreException catch (e) {
+      if (e.statusCode == 403) {
+        return 'Invite code found, waiting for team owner approval (member-only privacy rules active).';
+      }
+      return e.message;
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  Future<void> setTeamCaptain(CricketTeam team, String newCaptainUid) async {
+    final token = await _validIdToken();
+    await firestore.updateDocument(
+      idToken: token,
+      path: 'teams/${team.teamId}',
+      data: {'captainUid': newCaptainUid},
+      serverTimestampFields: ['updatedAt'],
+    );
+    await loadMyTeams();
+  }
+
+  // ---------------- TOURNAMENTS (BCC + TEAM) ----------------
+
+  Future<BccTournament> saveTournament(BccTournament tournament) async {
+    final token = await _validIdToken();
+    final existsLocally =
+        myTournaments.any((t) => t.tournamentId == tournament.tournamentId);
+    if (existsLocally) {
+      await firestore.updateDocument(
+        idToken: token,
+        path: 'tournaments/${tournament.tournamentId}',
+        data: {
+          'status': tournament.status,
+          'teams': tournament.teams.map((e) => e.toMap()).toList(),
+          'fixtures': tournament.fixtures.map((e) => e.toMap()).toList(),
+          'standings': tournament.standings.map((e) => e.toMap()).toList(),
+          'winnerTeamName': tournament.winnerTeamName,
+          'participantUids': tournament.participantUids,
+        },
+        serverTimestampFields: ['updatedAt'],
+      );
+    } else {
+      await firestore.setDocument(
+        idToken: token,
+        path: 'tournaments/${tournament.tournamentId}',
+        data: tournament.toMap(),
+        createOnly: true,
+        serverTimestampFields: ['createdAt', 'updatedAt'],
+      );
+    }
+    final idx = myTournaments.indexWhere((t) => t.tournamentId == tournament.tournamentId);
+    if (idx >= 0) {
+      myTournaments[idx] = tournament;
+    } else {
+      myTournaments.insert(0, tournament);
+    }
+    notifyListeners();
+    return tournament;
+  }
+
+  // ---------------- NOTIFICATIONS ----------------
+
+  Future<void> markNotificationRead(AppNotification n, {String? newStatus}) async {
+    final token = await _validIdToken();
+    await firestore.updateDocument(
+      idToken: token,
+      path: 'notifications/${n.notificationId}',
+      data: {
+        'isRead': true,
+        if (newStatus != null) 'status': newStatus,
+      },
+    );
+    await loadNotifications();
+  }
+}

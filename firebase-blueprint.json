@@ -1,0 +1,309 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Public, PII-free cricket player profile and career statistics.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 40 },
+        "avatarId": { "type": "string", "maxLength": 50 },
+        "role": { "type": "string", "maxLength": 20 },
+        "isOnline": { "type": "boolean" },
+        "matchesPlayed": { "type": "integer" },
+        "matchesWon": { "type": "integer" },
+        "matchesLost": { "type": "integer" },
+        "runsScored": { "type": "integer" },
+        "fours": { "type": "integer" },
+        "sixes": { "type": "integer" },
+        "fifties": { "type": "integer" },
+        "hundreds": { "type": "integer" },
+        "wickets": { "type": "integer" },
+        "highestScore": { "type": "integer" },
+        "lastUsernameChangedAt": { "type": "timestamp" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["uid", "displayName", "role", "matchesPlayed", "matchesWon", "matchesLost", "runsScored", "fours", "sixes", "fifties", "hundreds", "wickets", "highestScore", "lastUsernameChangedAt", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "Private User Settings",
+      "description": "Owner-only email, accessibility, commentary, notification preferences, and blocked users.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 320 },
+        "isVisuallyImpaired": { "type": "boolean" },
+        "textScaleFactor": { "type": "number" },
+        "audioFeedbackEnabled": { "type": "boolean" },
+        "commentaryEnabled": { "type": "boolean" },
+        "commentaryLanguage": { "type": "string", "maxLength": 8 },
+        "selectedCommentators": { "type": "array", "maxItems": 3 },
+        "commentaryVolume": { "type": "number" },
+        "commentarySpeed": { "type": "number" },
+        "aiCommentaryEndpoint": { "type": "string", "maxLength": 300 },
+        "notificationsEnabled": { "type": "boolean" },
+        "blockedUserIds": { "type": "array", "maxItems": 100 },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["uid", "email", "isVisuallyImpaired", "commentaryEnabled", "commentaryLanguage", "selectedCommentators", "notificationsEnabled", "updatedAt"]
+    },
+    "Match": {
+      "title": "Cricket Match",
+      "description": "Real-time multiplayer match room for 1v1, Team vs Team, and BCC Tournament matches.",
+      "type": "object",
+      "properties": {
+        "matchId": { "type": "string", "maxLength": 128 },
+        "mode": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "maxLength": 20 },
+        "inviteCode": { "type": "string", "maxLength": 12 },
+        "isPublic": { "type": "boolean" },
+        "hostUid": { "type": "string", "maxLength": 128 },
+        "hostName": { "type": "string", "maxLength": 40 },
+        "guestUid": { "type": "string", "maxLength": 128 },
+        "guestName": { "type": "string", "maxLength": 40 },
+        "totalOvers": { "type": "integer" },
+        "totalWickets": { "type": "integer" },
+        "tossWinnerUid": { "type": "string", "maxLength": 128 },
+        "tossChoice": { "type": "string", "maxLength": 10 },
+        "currentBattingUid": { "type": "string", "maxLength": 128 },
+        "currentInnings": { "type": "integer" },
+        "innings1Runs": { "type": "integer" },
+        "innings1Wickets": { "type": "integer" },
+        "innings1Balls": { "type": "integer" },
+        "innings2Runs": { "type": "integer" },
+        "innings2Wickets": { "type": "integer" },
+        "innings2Balls": { "type": "integer" },
+        "targetRuns": { "type": "integer" },
+        "hostMove": { "type": "integer" },
+        "guestMove": { "type": "integer" },
+        "roundNumber": { "type": "integer" },
+        "lastBallEvent": { "type": "string", "maxLength": 200 },
+        "winnerUid": { "type": "string", "maxLength": 128 },
+        "winnerName": { "type": "string", "maxLength": 40 },
+        "participantIds": { "type": "array", "maxItems": 22 },
+        "teamAId": { "type": "string", "maxLength": 128 },
+        "teamBId": { "type": "string", "maxLength": 128 },
+        "tournamentId": { "type": "string", "maxLength": 128 },
+        "statsRecordedByUids": { "type": "array", "maxItems": 22 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["matchId", "mode", "status", "isPublic", "hostUid", "hostName", "guestUid", "totalOvers", "totalWickets", "currentInnings", "innings1Runs", "innings1Wickets", "innings1Balls", "innings2Runs", "innings2Wickets", "innings2Balls", "targetRuns", "hostMove", "guestMove", "roundNumber", "participantIds", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "Chat Message",
+      "description": "In-game match or team text message.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 40 },
+        "text": { "type": "string", "maxLength": 500 },
+        "isSystem": { "type": "boolean" },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["messageId", "senderUid", "senderName", "text", "createdAt"]
+    },
+    "MatchHistoryRecord": {
+      "title": "Match History Record",
+      "description": "Immutable completed match summary owned by a player.",
+      "type": "object",
+      "properties": {
+        "recordId": { "type": "string", "maxLength": 257 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "matchId": { "type": "string", "maxLength": 128 },
+        "mode": { "type": "string", "maxLength": 30 },
+        "opponentName": { "type": "string", "maxLength": 60 },
+        "result": { "type": "string", "maxLength": 10 },
+        "runsScored": { "type": "integer" },
+        "fours": { "type": "integer" },
+        "sixes": { "type": "integer" },
+        "wicketsTaken": { "type": "integer" },
+        "ballsFaced": { "type": "integer" },
+        "opponentScore": { "type": "integer" },
+        "oversPlayed": { "type": "string", "maxLength": 20 },
+        "tournamentName": { "type": "string", "maxLength": 100 },
+        "playedAt": { "type": "timestamp" }
+      },
+      "required": ["recordId", "ownerUid", "matchId", "mode", "opponentName", "result", "runsScored", "fours", "sixes", "wicketsTaken", "ballsFaced", "opponentScore", "oversPlayed", "playedAt"]
+    },
+    "Team": {
+      "title": "Cricket Team",
+      "description": "Player-created club for Team vs Team matches and tournaments.",
+      "type": "object",
+      "properties": {
+        "teamId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 50 },
+        "logoId": { "type": "string", "maxLength": 40 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "captainUid": { "type": "string", "maxLength": 128 },
+        "inviteCode": { "type": "string", "maxLength": 12 },
+        "memberIds": { "type": "array", "maxItems": 20 },
+        "memberNames": { "type": "object" },
+        "matchesPlayed": { "type": "integer" },
+        "wins": { "type": "integer" },
+        "losses": { "type": "integer" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["teamId", "name", "logoId", "ownerUid", "captainUid", "inviteCode", "memberIds", "matchesPlayed", "wins", "losses", "createdAt", "updatedAt"]
+    },
+    "Tournament": {
+      "title": "Tournament",
+      "description": "BCC Tournament or custom Team Tournament with fixtures, standings, and winner.",
+      "type": "object",
+      "properties": {
+        "tournamentId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 20 },
+        "name": { "type": "string", "maxLength": 80 },
+        "format": { "type": "string", "maxLength": 40 },
+        "inviteCode": { "type": "string", "maxLength": 12 },
+        "countryCode": { "type": "string", "maxLength": 10 },
+        "countryName": { "type": "string", "maxLength": 60 },
+        "squadPlayerIds": { "type": "array", "maxItems": 25 },
+        "captainPlayerId": { "type": "string", "maxLength": 80 },
+        "rulesSummary": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "maxLength": 20 },
+        "teams": { "type": "array", "maxItems": 16 },
+        "fixtures": { "type": "array", "maxItems": 60 },
+        "standings": { "type": "array", "maxItems": 16 },
+        "winnerTeamName": { "type": "string", "maxLength": 80 },
+        "participantUids": { "type": "array", "maxItems": 32 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["tournamentId", "ownerUid", "type", "name", "format", "status", "participantUids", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "User Notification",
+      "description": "In-app invitations and match/tournament alerts.",
+      "type": "object",
+      "properties": {
+        "notificationId": { "type": "string", "maxLength": 128 },
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 40 },
+        "type": { "type": "string", "maxLength": 30 },
+        "title": { "type": "string", "maxLength": 100 },
+        "body": { "type": "string", "maxLength": 300 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "status": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["notificationId", "recipientUid", "senderUid", "type", "title", "body", "isRead", "status", "createdAt"]
+    },
+    "TeamInvite": {
+      "title": "Team Invite Lookup",
+      "description": "Exact-code invite lookup preventing team enumeration.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "maxLength": 12 },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "teamName": { "type": "string", "maxLength": 50 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["inviteCode", "teamId", "ownerUid", "teamName", "createdAt"]
+    },
+    "TeamJoinClaim": {
+      "title": "Team Join Claim",
+      "description": "Single-use write-only proof document (inviteCode_uid).",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "maxLength": 12 },
+        "teamId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["inviteCode", "teamId", "uid", "createdAt"]
+    },
+    "TournamentInvite": {
+      "title": "Tournament Invite Lookup",
+      "description": "Exact-code invite lookup for tournaments.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "maxLength": 12 },
+        "tournamentId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["inviteCode", "tournamentId", "ownerUid", "createdAt"]
+    },
+    "TournamentJoinClaim": {
+      "title": "Tournament Join Claim",
+      "description": "Single-use write-only proof document (inviteCode_uid).",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "maxLength": 12 },
+        "tournamentId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["inviteCode", "tournamentId", "uid", "createdAt"]
+    },
+    "MatchInvite": {
+      "title": "Match Invite Lookup",
+      "description": "Exact-code invite lookup with non-secret pre-join lobby metadata for private 1v1 matches.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "maxLength": 12 },
+        "matchId": { "type": "string", "maxLength": 128 },
+        "hostUid": { "type": "string", "maxLength": 128 },
+        "hostName": { "type": "string", "maxLength": 40 },
+        "totalOvers": { "type": "integer" },
+        "totalWickets": { "type": "integer" },
+        "mode": { "type": "string", "maxLength": 30 },
+        "matchCreatedAt": { "type": "timestamp" },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["inviteCode", "matchId", "hostUid", "hostName", "totalOvers", "totalWickets", "mode", "matchCreatedAt", "createdAt"]
+    },
+    "MatchJoinClaim": {
+      "title": "Match Join Claim",
+      "description": "Single-use write-only proof document (inviteCode_uid) for private matches.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "maxLength": 12 },
+        "matchId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["inviteCode", "matchId", "uid", "createdAt"]
+    },
+    "UserReport": {
+      "title": "User Report",
+      "description": "Abuse report submitted during online match chat.",
+      "type": "object",
+      "properties": {
+        "reportId": { "type": "string", "maxLength": 128 },
+        "reporterUid": { "type": "string", "maxLength": 128 },
+        "reportedUid": { "type": "string", "maxLength": 128 },
+        "matchId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["reportId", "reporterUid", "reportedUid", "reason", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": { "schema": "UserProfile", "description": "Public discoverable cricket profiles and stats" },
+    "/users_private/{uid}": { "schema": "UserPrivate", "description": "Owner-only email, accessibility, commentary, and block list" },
+    "/matches/{matchId}": { "schema": "Match", "description": "Live multiplayer match rooms" },
+    "/match_invites/{inviteCode}": { "schema": "MatchInvite", "description": "Exact-code invite lookup for private matches" },
+    "/match_join_claims/{claimId}": { "schema": "MatchJoinClaim", "description": "Single-use write-only proof document (inviteCode_uid) for private matches" },
+    "/matches/{matchId}/messages/{messageId}": { "schema": "ChatMessage", "description": "Match chat messages" },
+    "/match_history/{recordId}": { "schema": "MatchHistoryRecord", "description": "Completed match history per user" },
+    "/teams/{teamId}": { "schema": "Team", "description": "Private member-only cricket clubs for Team vs Team mode" },
+    "/team_invites/{inviteCode}": { "schema": "TeamInvite", "description": "Exact-code invite lookup preventing team enumeration" },
+    "/team_join_claims/{claimId}": { "schema": "TeamJoinClaim", "description": "Single-use write-only proof document (inviteCode_uid)" },
+    "/teams/{teamId}/messages/{messageId}": { "schema": "ChatMessage", "description": "Team club chat messages" },
+    "/tournaments/{tournamentId}": { "schema": "Tournament", "description": "BCC and custom team tournaments" },
+    "/tournament_invites/{inviteCode}": { "schema": "TournamentInvite", "description": "Exact-code invite lookup for tournaments" },
+    "/tournament_join_claims/{claimId}": { "schema": "TournamentJoinClaim", "description": "Single-use write-only proof document (inviteCode_uid)" },
+    "/notifications/{notificationId}": { "schema": "Notification", "description": "Invitations and match notifications" },
+    "/reports/{reportId}": { "schema": "UserReport", "description": "Moderation reports from online matches" }
+  }
+}

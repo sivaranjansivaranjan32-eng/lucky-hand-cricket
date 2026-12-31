@@ -14,6 +14,14 @@
       },
       "oauth_client": [
         {
+          "client_id": "15687903563-8vcddn30c740jjddbd0lr4scd2599nam.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.luckyhandcricket.lucky_hand_cricket",
+            "certificate_hash": "76a434b89df57be30cf657659f5c6efafde6358e"
+          }
+        },
+        {
           "client_id": "15687903563-eipghbnep72phnqqt1em7jive96q9jci.apps.googleusercontent.com",
           "client_type": 3
         }

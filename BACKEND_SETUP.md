@@ -23,16 +23,20 @@ Lucky Hand Cricket is pre-configured to use a **free Google Cloud Starter Tier**
 
 Email & Password authentication (with real Firebase email verification and password reset) works immediately out of the box.
 
-For **native Android Google Sign-In** (the official Google account picker dialog inside the APK), Google requires your APK's **SHA-1 signing fingerprint** to be registered on the Android app inside Firebase Console:
+For **native Android Google Sign-In** (the official Google account picker dialog inside the APK), Google requires your APK's **SHA-1 and SHA-256 signing fingerprints** to be registered on the Android app inside Firebase Console.
 
-1. Use the SHA-1 fingerprint of the prebuilt Lucky Hand Cricket APKs (`Lucky-Hand-Cricket-v1.0.0-release.apk` / `debug.apk`, currently signed with the Android debug key):
-   ```text
-   76:A4:34:B8:9D:F5:7B:E3:0C:F6:57:65:9F:5C:6E:FA:FD:E6:35:8E
-   ```
-   *(Or inspect any custom release keystore via `keytool -list -v -keystore your-release.jks`.)*
+Both fingerprints for the included testing build (`Lucky-Hand-Cricket.apk`, signed with the Android Debug keystore) are **already registered** on Firebase Android App `1:15687903563:android:b81ddb97a0984ddc3860ce`, and `android/app/google-services.json` includes the generated Android OAuth client (`client_type: 1`):
+
+- **SHA-1:** `76:A4:34:B8:9D:F5:7B:E3:0C:F6:57:65:9F:5C:6E:FA:FD:E6:35:8E`
+- **SHA-256:** `7F:82:6A:71:14:97:70:F8:D2:5B:28:5B:31:DD:5C:78:A8:04:E3:61:38:2D:1D:63:F5:4C:42:61:BD:2C:0A:24`
+- **Android OAuth Client (`client_type: 1`):** `15687903563-8vcddn30c740jjddbd0lr4scd2599nam.apps.googleusercontent.com`
+- **Web / Server OAuth Client (`client_type: 3`):** `15687903563-eipghbnep72phnqqt1em7jive96q9jci.apps.googleusercontent.com`
+
+If you later sign a Google Play Store release with your own private upload keystore:
+1. Run `keytool -list -v -keystore your-release.jks`.
 2. Open **Firebase Console** → Project `strategic-purpose-w3zd3` → **Project Settings** → **Your Apps** → **Lucky Hand Cricket Android** (`com.luckyhandcricket.lucky_hand_cricket`).
-3. Click **Add fingerprint**, paste your `SHA-1` value, and save.
-4. Download the updated `google-services.json` and place it in `android/app/google-services.json` if adding new OAuth clients.
+3. Click **Add fingerprint**, paste both `SHA-1` and `SHA-256` values, and save.
+4. Download the updated `google-services.json` and place it in `android/app/google-services.json`.
 
 ## 3. Firestore Collections (`lucky-hand-cricket-db`)
 
@@ -80,4 +84,4 @@ gcloud alpha firebase security-rules release "cloud.firestore/lucky-hand-cricket
 
 ## 7. Security Note on Prototype Rules
 
-The deployed `firestore.rules` enforce authentication, PII separation, owner-only writes, participant-scoped chat, immutable match history, and the 24-hour username lock. Review and verify rules before wide public launch on Google Play Store.
+The hardened `firestore.rules` enforce authentication, PII separation, owner-only writes, participant-scoped chat, immutable match history, and the 24-hour username lock. Because billing-free Starter Tier does not include Cloud Functions / Admin SDK for server-side move secrecy or stat aggregation, the independent rules audit scores client-direct rules at `2/5` and **the ruleset has not yet been released to `lucky-hand-cricket-db`**. Review and decide whether to release the prototype rules for testing or upgrade to a billed project with Cloud Functions before wide public launch on Google Play Store.

@@ -26,5 +26,5 @@ An original, accessible, multiplayer Android hand cricket game built with **Flut
 ```bash
 flutter pub get
 flutter test
-flutter build apk --debug
+flutter build apk --release
 ```

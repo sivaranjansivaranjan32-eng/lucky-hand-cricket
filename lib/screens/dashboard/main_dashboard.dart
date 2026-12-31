@@ -120,6 +120,14 @@ class _MainDashboardState extends State<MainDashboard> {
     return ListView(
       padding: const EdgeInsets.all(18),
       children: [
+        if (state.cloudSyncNotice != null) ...[
+          InfoBanner(
+            message: state.cloudSyncNotice!,
+            icon: Icons.cloud_queue,
+            color: AppColors.trophyGold,
+          ),
+          const SizedBox(height: 12),
+        ],
         if (isEmailAuth && !emailVerified) ...[
           Card(
             color: AppColors.warmAmber.withValues(alpha: 0.16),

@@ -41,6 +41,7 @@ class AppState extends ChangeNotifier {
   List<CricketTeam> myTeams = [];
   List<BccTournament> myTournaments = [];
   List<AppNotification> notifications = [];
+  String? cloudSyncNotice;
 
   int get unreadNotificationCount =>
       notifications.where((n) => !n.isRead).length;
@@ -51,6 +52,8 @@ class AppState extends ChangeNotifier {
   static const String _viPrefKey = 'lhc_vi_mode_local';
   static const String _scalePrefKey = 'lhc_text_scale_local';
   static const String _setupDonePrefix = 'lhc_setup_done_';
+  static const String _localProfilePrefix = 'lhc_profile_cache_';
+  static const String _localPrivatePrefix = 'lhc_private_cache_';
 
   Future<void> initialize() async {
     stage = AppStage.loading;
@@ -237,6 +240,28 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  Map<String, dynamic> _jsonSafeMap(Map<String, dynamic> m) {
+    final out = <String, dynamic>{};
+    m.forEach((k, v) {
+      if (v is DateTime) {
+        out[k] = v.toUtc().toIso8601String();
+      } else {
+        out[k] = v;
+      }
+    });
+    return out;
+  }
+
+  Future<void> _saveLocalProfile(UserProfile p) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('$_localProfilePrefix${p.uid}', jsonEncode(_jsonSafeMap(p.toMap())));
+  }
+
+  Future<void> _saveLocalPrivate(UserPrivateSettings ps) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('$_localPrivatePrefix${ps.uid}', jsonEncode(_jsonSafeMap(ps.toMap())));
+  }
+
   Future<void> completeProfileSetup({
     required String displayName,
     required String avatarId,
@@ -245,12 +270,10 @@ class AppState extends ChangeNotifier {
     if (s == null) return;
     isBusy = true;
     errorMessage = null;
+    cloudSyncNotice = null;
     notifyListeners();
     try {
       final token = await _validIdToken();
-      // Initialize lastUsernameChangedAt 25 hours in the past on first creation?
-      // Security rule locks lastUsernameChangedAt to request.time on create,
-      // so users pick their initial username right here on setup.
       final now = DateTime.now().toUtc();
       final newProfile = UserProfile(
         uid: s.uid,
@@ -263,17 +286,30 @@ class AppState extends ChangeNotifier {
         updatedAt: now,
       );
 
-      await firestore.setDocument(
-        idToken: token,
-        path: 'users/${s.uid}',
-        data: newProfile.toMap(),
-        serverTimestampFields: ['lastUsernameChangedAt', 'createdAt', 'updatedAt'],
-      );
+      try {
+        await firestore.setDocument(
+          idToken: token,
+          path: 'users/${s.uid}',
+          data: newProfile.toMap(),
+          serverTimestampFields: ['lastUsernameChangedAt', 'createdAt', 'updatedAt'],
+        );
+      } on FirestoreException catch (fe) {
+        if (fe.statusCode == 403) {
+          cloudSyncNotice =
+              'Signed in successfully, but cloud Firestore sync is pending security rules deployment.';
+        } else {
+          cloudSyncNotice = 'Cloud profile sync pending (${fe.message}).';
+        }
+      } catch (_) {
+        cloudSyncNotice = 'Saved profile locally. Cloud sync will retry when online.';
+      }
+
       try {
         await authService.updateDisplayName(token, displayName.trim());
       } catch (_) {}
 
       profile = newProfile;
+      await _saveLocalProfile(newProfile);
       session = s.copyWith(displayName: displayName.trim());
       await authService.saveSession(session!);
       stage = AppStage.accessibilitySetup;
@@ -294,7 +330,6 @@ class AppState extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
-      final token = await _validIdToken();
       final now = DateTime.now().toUtc();
       final existing = privateSettings;
       final defaultComms = CommentaryCatalog.defaultIdsForLanguage(CommentaryLanguage.tamil);
@@ -312,14 +347,27 @@ class AppState extends ChangeNotifier {
         updatedAt: now,
       );
 
-      await firestore.setDocument(
-        idToken: token,
-        path: 'users_private/${s.uid}',
-        data: updated.toMap(),
-        serverTimestampFields: ['updatedAt'],
-      );
+      try {
+        final token = await _validIdToken();
+        await firestore.setDocument(
+          idToken: token,
+          path: 'users_private/${s.uid}',
+          data: updated.toMap(),
+          serverTimestampFields: ['updatedAt'],
+        );
+      } on FirestoreException catch (fe) {
+        if (fe.statusCode == 403) {
+          cloudSyncNotice =
+              'Accessibility saved on this device. Cloud sync awaits email verification / Firestore rules deployment.';
+        } else {
+          cloudSyncNotice = 'Accessibility saved on this device. Cloud sync pending (${fe.message}).';
+        }
+      } catch (_) {
+        cloudSyncNotice = 'Accessibility saved on this device. Cloud sync will retry when online.';
+      }
 
       privateSettings = updated;
+      await _saveLocalPrivate(updated);
       _applyLocalServices();
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_viPrefKey, visuallyImpaired);
@@ -346,6 +394,7 @@ class AppState extends ChangeNotifier {
     myTeams = [];
     myTournaments = [];
     notifications = [];
+    cloudSyncNotice = null;
     stage = AppStage.auth;
     notifyListeners();
   }
@@ -355,23 +404,52 @@ class AppState extends ChangeNotifier {
   Future<void> _loadUserData() async {
     final s = session;
     if (s == null) return;
+    final prefs = await SharedPreferences.getInstance();
     final token = await _validIdToken();
 
     try {
       final pubDoc = await firestore.getDocument(idToken: token, path: 'users/${s.uid}');
       if (pubDoc != null) {
         profile = UserProfile.fromMap(pubDoc.data);
+        await _saveLocalProfile(profile!);
+        cloudSyncNotice = null;
+      }
+    } on FirestoreException catch (fe) {
+      if (fe.statusCode == 403) {
+        cloudSyncNotice =
+            'Signed in via Firebase Auth. Cloud Firestore sync is pending security rules deployment.';
       }
     } catch (_) {}
+
+    if (profile == null) {
+      final rawProf = prefs.getString('$_localProfilePrefix${s.uid}');
+      if (rawProf != null && rawProf.isNotEmpty) {
+        try {
+          profile = UserProfile.fromMap(jsonDecode(rawProf) as Map<String, dynamic>);
+        } catch (_) {}
+      }
+    }
 
     try {
       final privDoc =
           await firestore.getDocument(idToken: token, path: 'users_private/${s.uid}');
       if (privDoc != null) {
         privateSettings = UserPrivateSettings.fromMap(privDoc.data);
+        await _saveLocalPrivate(privateSettings!);
         _applyLocalServices();
       }
     } catch (_) {}
+
+    if (privateSettings == null) {
+      final rawPriv = prefs.getString('$_localPrivatePrefix${s.uid}');
+      if (rawPriv != null && rawPriv.isNotEmpty) {
+        try {
+          privateSettings =
+              UserPrivateSettings.fromMap(jsonDecode(rawPriv) as Map<String, dynamic>);
+          _applyLocalServices();
+        } catch (_) {}
+      }
+    }
   }
 
   void _applyLocalServices() {

@@ -1,51 +1,37 @@
-# Installing Lucky Hand Cricket APK on Android
+# Installing Lucky Hand Cricket on Android
 
-## Option 1: Direct APK Installation (Testing)
+## Standard APK Installation
 
-1. Download **`Lucky-Hand-Cricket-v1.0.0-debug.apk`** (or the signed release APK if installing the release build).
-2. On your Android phone, open the downloaded `.apk` file from your **Downloads** folder or notification shade.
-3. If Android prompts *"For your security, your phone is not allowed to install unknown apps from this source"*:
-   - Tap **Settings**
-   - Enable **Allow from this source**
-   - Return and tap **Install**
-4. Once installed, open **Lucky Hand Cricket**.
+1. Download **`Lucky-Hand-Cricket.apk`** (one standard Android APK for supported Android devices).
+2. Open your **Files / Downloads** app and tap `Lucky-Hand-Cricket.apk`.
+3. If Android prompts *"Install unknown apps"*, tap **Settings**, enable **Allow from this source**, return, and tap **Install**.
+4. If Google Play Protect shows a testing-key warning (normal for debug-key-signed testing APKs), tap **More details → Install anyway**.
+5. Open **Lucky Hand Cricket**.
 
-## Option 2: Install via ADB (Developer)
+## Install via ADB (Developer)
 
 ```bash
-adb install -r Lucky-Hand-Cricket-v1.0.0-debug.apk
+adb install -r Lucky-Hand-Cricket.apk
 ```
 
-## Minimum Android Requirements
+## Supported Android Configuration
 
-- **OS:** Android 7.0 (API 24) or higher recommended (compiled against Android SDK 36).
-- **Network:** Active internet connection for Firebase Authentication, online multiplayer, chat, teams, and tournaments. **Play with Computer** practice mode works offline once signed in.
-- **TTS Voices (for Commentary & Accessibility):** For best **Tamil, Hindi, Telugu, Kannada, Malayalam, and English** voice output, install/update **Speech Recognition & Synthesis from Google** in the Google Play Store and download the desired language voice packs under Android **Settings → System → Languages & Input → Text-to-speech output**.
-- **TalkBack:** Turn on Android TalkBack to experience full accessible audio navigation, number selection labels (`"Number 4, Select batting number."`), and spoken score announcements.
+- **Package Name:** `com.luckyhandcricket.lucky_hand_cricket`
+- **Minimum OS:** Android 7.0 (API 24)
+- **Target OS:** Android 16 (API 36)
+- **Architectures Included:** `arm64-v8a`, `armeabi-v7a`, `x86_64` (inside one standard APK file)
+- **Commentary Voices:** For best Tamil, English, Hindi, Telugu, Kannada, and Malayalam speech quality, install language voice packs under Android **Settings → Text-to-speech output**.
+- **TalkBack:** Works seamlessly with Android TalkBack screen-reader navigation.
 
 ## Building from Source
 
 ```bash
-cd lucky_hand_cricket
 flutter pub get
-flutter analyze
+flutter analyze --no-fatal-infos
 flutter test
-flutter build apk --debug
-# Or signed release APK (with your own keystore configured in android/key.properties):
 flutter build apk --release
 ```
 
-## Signing Release Builds for Google Play Store
+## Signing for Google Play Store
 
-The debug APK is signed with the standard Android debug key for immediate testing. For Google Play Store publication:
-
-1. Generate your private upload keystore (keep it safe and never share/commit it):
-   ```bash
-   keytool -genkey -v -keystore upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
-   ```
-2. Configure `android/key.properties` and update `signingConfigs` in `android/app/build.gradle.kts`.
-3. Register the release SHA-1 fingerprint in Firebase Console so Google Sign-In works on Play Store builds.
-4. Build an App Bundle:
-   ```bash
-   flutter build appbundle --release
-   ```
+This testing build is signed with the Android Debug keystore (`CN=Android Debug`). For a Google Play Store production release, generate your own private upload keystore, configure `android/key.properties`, register your upload key SHA-1 and SHA-256 in Firebase Console, and run `flutter build appbundle --release`.

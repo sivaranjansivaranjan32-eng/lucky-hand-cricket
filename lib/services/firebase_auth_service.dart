@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -93,6 +95,7 @@ class PendingGoogleAccount {
 
 class FirebaseAuthService {
   static const String _sessionKey = 'lhc_auth_session_v1';
+  static const Duration _timeout = Duration(seconds: 20);
 
   final GoogleSignIn _googleSignIn = GoogleSignIn(
     scopes: ['email', 'profile'],
@@ -100,7 +103,11 @@ class FirebaseAuthService {
   );
 
   String _mapAuthError(String code) {
-    switch (code) {
+    final upper = code.toUpperCase();
+    if (upper.startsWith('WEAK_PASSWORD')) {
+      return 'Password must be at least 6 characters long.';
+    }
+    switch (upper) {
       case 'EMAIL_EXISTS':
         return 'This email is already registered. Please sign in instead.';
       case 'EMAIL_NOT_FOUND':
@@ -110,19 +117,48 @@ class FirebaseAuthService {
         return 'Incorrect password. Please try again or reset your password.';
       case 'INVALID_EMAIL':
         return 'Please enter a valid email address.';
-      case 'WEAK_PASSWORD':
-        return 'Password must be at least 6 characters long.';
       case 'USER_DISABLED':
         return 'This account has been disabled.';
       case 'TOO_MANY_ATTEMPTS_TRY_LATER':
         return 'Too many attempts. Please wait a moment and try again.';
       case 'OPERATION_NOT_ALLOWED':
         return 'This sign-in method is not enabled in Firebase Authentication.';
+      case 'INVALID_IDP_RESPONSE':
+        return 'Google sign-in token expired or was invalid. Please select your Google account again.';
+      case 'INVALID_REQ_TYPE':
+        return 'Authentication request configuration error. Please try again.';
+      case 'NETWORK_ERROR':
+        return 'No internet connection. Please check your mobile data or Wi-Fi and try again.';
       default:
-        if (code.startsWith('WEAK_PASSWORD')) {
-          return 'Password must be at least 6 characters long.';
-        }
         return code.replaceAll('_', ' ');
+    }
+  }
+
+  Map<String, dynamic> _safeJson(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic>) return decoded;
+    } catch (_) {}
+    return const {};
+  }
+
+  Future<http.Response> _postJson(Uri uri, Map<String, dynamic> payload) async {
+    try {
+      return await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(payload),
+          )
+          .timeout(_timeout);
+    } on TimeoutException {
+      throw const AuthException(
+        'Connection timed out. Please check your internet connection and try again.',
+      );
+    } catch (e) {
+      throw AuthException(
+        'Network error while connecting to Firebase Authentication: $e',
+      );
     }
   }
 
@@ -159,7 +195,11 @@ class FirebaseAuthService {
   /// so the app can display the confirmation screen before exchanging with Firebase.
   Future<PendingGoogleAccount> pickGoogleAccount() async {
     try {
-      await _googleSignIn.signOut();
+      // Clear any previous selection safely; never let signOut block opening the picker.
+      try {
+        await _googleSignIn.signOut();
+      } catch (_) {}
+
       final account = await _googleSignIn.signIn();
       if (account == null) {
         throw const AuthException('Google account selection was cancelled.');
@@ -168,7 +208,7 @@ class FirebaseAuthService {
       if ((auth.idToken == null || auth.idToken!.isEmpty) &&
           (auth.accessToken == null || auth.accessToken!.isEmpty)) {
         throw const AuthException(
-          'Google returned no authentication token. Please ensure this app\'s SHA-1 fingerprint is registered in Firebase/Google Cloud Console.',
+          'Google returned no authentication token. Please verify Google Play Services is updated and try again, or sign in with Email.',
         );
       }
       return PendingGoogleAccount(
@@ -179,11 +219,33 @@ class FirebaseAuthService {
       );
     } on AuthException {
       rethrow;
+    } on PlatformException catch (e) {
+      final msg = '${e.code}: ${e.message ?? ''}';
+      if (e.code == 'sign_in_canceled') {
+        throw const AuthException('Google account selection was cancelled.');
+      }
+      if (msg.contains('ApiException: 10') || msg.contains('DEVELOPER_ERROR')) {
+        throw const AuthException(
+          'Google Sign-In configuration mismatch (code 10). '
+          'Ensure this APK\'s SHA-1 certificate matches Firebase Console (see BACKEND_SETUP.md), '
+          'or continue with Email Sign-In.',
+        );
+      }
+      if (msg.contains('ApiException: 7') || msg.contains('network_error')) {
+        throw const AuthException(
+          'Network error during Google Sign-In. Please check your internet connection and try again.',
+        );
+      }
+      if (msg.contains('ApiException: 12500')) {
+        throw const AuthException(
+          'Google Sign-In failed on Google Play Services (code 12500). '
+          'Please update Google Play Services or sign in with Email.',
+        );
+      }
+      throw AuthException('Google Sign-In error ($msg). Please try again or use Email Sign-In.');
     } catch (e) {
       throw AuthException(
-        'Google Sign-In could not complete on this device. '
-        'If using a test APK, register the device/build SHA-1 in Google Cloud Console (see BACKEND_SETUP.md), '
-        'or continue with Email Sign-In. Details: $e',
+        'Google Sign-In error: $e. Please try again or continue with Email Sign-In.',
       );
     }
   }
@@ -197,18 +259,14 @@ class FirebaseAuthService {
         ? 'id_token=${Uri.encodeQueryComponent(pending.idToken)}&providerId=google.com'
         : 'access_token=${Uri.encodeQueryComponent(pending.accessToken)}&providerId=google.com';
 
-    final res = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'postBody': postBody,
-        'requestUri': 'http://localhost',
-        'returnIdpCredential': true,
-        'returnSecureToken': true,
-      }),
-    );
+    final res = await _postJson(uri, {
+      'postBody': postBody,
+      'requestUri': 'https://${FirebaseConfig.authDomain}/__/auth/handler',
+      'returnIdpCredential': true,
+      'returnSecureToken': true,
+    });
 
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = _safeJson(res.body);
     if (res.statusCode != 200) {
       final errCode = (body['error']?['message'] ?? 'GOOGLE_SIGN_IN_FAILED').toString();
       throw AuthException(_mapAuthError(errCode));
@@ -222,7 +280,7 @@ class FirebaseAuthService {
       idToken: '${body['idToken']}',
       refreshToken: '${body['refreshToken']}',
       expiresAt: DateTime.now().toUtc().add(Duration(seconds: expiresIn)),
-      emailVerified: body['emailVerified'] == true || true,
+      emailVerified: body['emailVerified'] == true,
       provider: 'google',
     );
     await saveSession(session);
@@ -237,23 +295,19 @@ class FirebaseAuthService {
     final uri = Uri.parse(
       '${FirebaseConfig.identityToolkitBase}/accounts:signUp?key=${FirebaseConfig.apiKey}',
     );
-    final res = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'email': email.trim(),
-        'password': password,
-        'returnSecureToken': true,
-      }),
-    );
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final res = await _postJson(uri, {
+      'email': email.trim(),
+      'password': password,
+      'returnSecureToken': true,
+    });
+    final body = _safeJson(res.body);
     if (res.statusCode != 200) {
       final errCode = (body['error']?['message'] ?? 'SIGN_UP_FAILED').toString();
       throw AuthException(_mapAuthError(errCode));
     }
 
     final expiresIn = int.tryParse('${body['expiresIn']}') ?? 3600;
-    var session = AuthSession(
+    final session = AuthSession(
       uid: '${body['localId']}',
       email: '${body['email'] ?? email.trim()}',
       displayName: displayName.trim(),
@@ -284,16 +338,12 @@ class FirebaseAuthService {
     final uri = Uri.parse(
       '${FirebaseConfig.identityToolkitBase}/accounts:signInWithPassword?key=${FirebaseConfig.apiKey}',
     );
-    final res = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'email': email.trim(),
-        'password': password,
-        'returnSecureToken': true,
-      }),
-    );
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final res = await _postJson(uri, {
+      'email': email.trim(),
+      'password': password,
+      'returnSecureToken': true,
+    });
+    final body = _safeJson(res.body);
     if (res.statusCode != 200) {
       final errCode = (body['error']?['message'] ?? 'SIGN_IN_FAILED').toString();
       throw AuthException(_mapAuthError(errCode));
@@ -327,17 +377,15 @@ class FirebaseAuthService {
     final uri = Uri.parse(
       '${FirebaseConfig.identityToolkitBase}/accounts:sendOobCode?key=${FirebaseConfig.apiKey}',
     );
-    final res = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'requestType': 'VERIFY_EMAIL',
-        'idToken': idToken,
-      }),
-    );
+    final res = await _postJson(uri, {
+      'requestType': 'VERIFY_EMAIL',
+      'idToken': idToken,
+    });
     if (res.statusCode != 200) {
-      final body = jsonDecode(res.body) as Map<String, dynamic>;
-      throw AuthException(_mapAuthError('${body['error']?['message'] ?? 'Failed to send verification email.'}'));
+      final body = _safeJson(res.body);
+      throw AuthException(
+        _mapAuthError('${body['error']?['message'] ?? 'Failed to send verification email.'}'),
+      );
     }
   }
 
@@ -345,17 +393,15 @@ class FirebaseAuthService {
     final uri = Uri.parse(
       '${FirebaseConfig.identityToolkitBase}/accounts:sendOobCode?key=${FirebaseConfig.apiKey}',
     );
-    final res = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'requestType': 'PASSWORD_RESET',
-        'email': email.trim(),
-      }),
-    );
+    final res = await _postJson(uri, {
+      'requestType': 'PASSWORD_RESET',
+      'email': email.trim(),
+    });
     if (res.statusCode != 200) {
-      final body = jsonDecode(res.body) as Map<String, dynamic>;
-      throw AuthException(_mapAuthError('${body['error']?['message'] ?? 'Could not send reset email.'}'));
+      final body = _safeJson(res.body);
+      throw AuthException(
+        _mapAuthError('${body['error']?['message'] ?? 'Could not send reset email.'}'),
+      );
     }
   }
 
@@ -363,15 +409,11 @@ class FirebaseAuthService {
     final uri = Uri.parse(
       '${FirebaseConfig.identityToolkitBase}/accounts:lookup?key=${FirebaseConfig.apiKey}',
     );
-    final res = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({'idToken': idToken}),
-    );
+    final res = await _postJson(uri, {'idToken': idToken});
     if (res.statusCode != 200) {
       throw const AuthException('Could not refresh account verification status.');
     }
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = _safeJson(res.body);
     final users = body['users'] as List?;
     if (users == null || users.isEmpty) {
       throw const AuthException('Account not found.');
@@ -383,33 +425,36 @@ class FirebaseAuthService {
     final uri = Uri.parse(
       '${FirebaseConfig.identityToolkitBase}/accounts:update?key=${FirebaseConfig.apiKey}',
     );
-    await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'idToken': idToken,
-        'displayName': displayName,
-        'returnSecureToken': false,
-      }),
-    );
+    await _postJson(uri, {
+      'idToken': idToken,
+      'displayName': displayName,
+      'returnSecureToken': false,
+    });
   }
 
   Future<AuthSession> refreshSession(AuthSession session) async {
     final uri = Uri.parse(
       '${FirebaseConfig.secureTokenBase}/token?key=${FirebaseConfig.apiKey}',
     );
-    final res = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: {
-        'grant_type': 'refresh_token',
-        'refresh_token': session.refreshToken,
-      },
-    );
+    final http.Response res;
+    try {
+      res = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+            body: {
+              'grant_type': 'refresh_token',
+              'refresh_token': session.refreshToken,
+            },
+          )
+          .timeout(_timeout);
+    } catch (_) {
+      throw const AuthException('Unable to refresh session. Please check your internet connection.');
+    }
     if (res.statusCode != 200) {
       throw const AuthException('Session expired. Please sign in again.');
     }
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final body = _safeJson(res.body);
     final expiresIn = int.tryParse('${body['expires_in']}') ?? 3600;
     final updated = session.copyWith(
       idToken: '${body['id_token']}',

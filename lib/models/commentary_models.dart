@@ -57,6 +57,7 @@ enum CommentaryEventType {
   twoRuns,
   threeRuns,
   four,
+  fiveRuns,
   six,
   wicket,
   fifty,

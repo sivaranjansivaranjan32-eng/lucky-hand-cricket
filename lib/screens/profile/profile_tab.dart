@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../config/app_theme.dart';
 import '../../services/app_state.dart';
+import '../../services/match_awards.dart';
 import '../../widgets/common_widgets.dart';
 import 'match_history_screen.dart';
 import 'profile_management_screen.dart';
@@ -95,6 +96,29 @@ class ProfileTab extends StatelessWidget {
             StatTile(label: 'Highest Score', value: '${p?.highestScore ?? 0}', icon: Icons.star, accentColor: AppColors.brightTurf),
           ],
         ),
+        if ((p?.earnedBadges ?? const {}).isNotEmpty) ...[
+          const SizedBox(height: 20),
+          Text(
+            'ACHIEVEMENTS & REWARD BADGES',
+            style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: AppColors.trophyGold,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 1.1,
+                ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: (p!.earnedBadges.entries.toList()
+                  ..sort((a, b) => b.value.compareTo(a.value)))
+                .map((e) => Chip(
+                      label: Text('${RewardBadge.emojiMap[e.key] ?? '🏅'} ${e.key} ×${e.value}'),
+                      backgroundColor: AppColors.cardSurface,
+                    ))
+                .toList(),
+          ),
+        ],
         const SizedBox(height: 22),
         Row(
           children: [

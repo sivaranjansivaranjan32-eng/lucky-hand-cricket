@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../config/app_theme.dart';
@@ -5,10 +6,11 @@ import '../../models/match_models.dart';
 import '../../models/team_models.dart';
 import '../../models/tournament_models.dart';
 import '../../services/app_state.dart';
+import '../../services/firestore_service.dart';
 import '../../widgets/common_widgets.dart';
 import '../../widgets/match_chat_sheet.dart';
 import '../tournament/tournament_dashboard_screen.dart';
-import 'online_match_screen.dart';
+import 'team_match_room_screen.dart';
 
 class TeamVTeamScreen extends StatefulWidget {
   final AppState appState;
@@ -20,11 +22,160 @@ class TeamVTeamScreen extends StatefulWidget {
 
 class _TeamVTeamScreenState extends State<TeamVTeamScreen> {
   final _joinCodeCtrl = TextEditingController();
+  Timer? _pollTimer;
+  List<OnlineMatch> _openTeamRooms = [];
+  bool _loadingRooms = true;
+  String? _roomError;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshTeamRooms(silent: false);
+    _pollTimer = Timer.periodic(
+      const Duration(milliseconds: 3000),
+      (_) => _refreshTeamRooms(silent: true),
+    );
+  }
 
   @override
   void dispose() {
+    _pollTimer?.cancel();
     _joinCodeCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _refreshTeamRooms({bool silent = false}) async {
+    if (!silent && mounted) setState(() => _loadingRooms = true);
+    try {
+      final list = await widget.appState.findWaitingMatches(modeFilter: 'team_v_team');
+      if (!mounted) return;
+      setState(() {
+        _openTeamRooms = list;
+        _roomError = null;
+        _loadingRooms = false;
+      });
+    } on FirestoreException catch (fe) {
+      if (!mounted) return;
+      setState(() {
+        _roomError = fe.friendlyMessage;
+        _loadingRooms = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _roomError = e.toString();
+        _loadingRooms = false;
+      });
+    }
+  }
+
+  Future<void> _showCreateTeamMatchDialog() async {
+    int playersPerTeam = 5;
+    int overs = 5;
+    int wickets = 5;
+    final myTeamName = widget.appState.myTeams.isNotEmpty
+        ? widget.appState.myTeams.first.name
+        : '${widget.appState.profile?.displayName ?? "My"} XI';
+    final teamACtrl = TextEditingController(text: myTeamName);
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModal) => AlertDialog(
+          title: const Text('Create Team Match Room'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: teamACtrl,
+                  decoration: const InputDecoration(labelText: 'Your Team Name'),
+                ),
+                const SizedBox(height: 12),
+                Text('Players per team: $playersPerTeam', style: const TextStyle(fontWeight: FontWeight.w700)),
+                Wrap(
+                  spacing: 8,
+                  children: [5, 7, 11].map((n) {
+                    return ChoiceChip(
+                      label: Text('${n}v$n'),
+                      selected: playersPerTeam == n,
+                      onSelected: (_) => setModal(() {
+                        playersPerTeam = n;
+                        wickets = n;
+                      }),
+                    );
+                  }).toList(),
+                ),
+                Slider(
+                  value: playersPerTeam.toDouble(),
+                  min: 2,
+                  max: 11,
+                  divisions: 9,
+                  onChanged: (v) => setModal(() => playersPerTeam = v.round()),
+                ),
+                Text('Overs: $overs  •  Wickets: $wickets'),
+                Slider(
+                  value: overs.toDouble(),
+                  min: 1,
+                  max: 20,
+                  divisions: 19,
+                  onChanged: (v) => setModal(() => overs = v.round()),
+                ),
+                Slider(
+                  value: wickets.toDouble(),
+                  min: 1,
+                  max: 10,
+                  divisions: 9,
+                  onChanged: (v) => setModal(() => wickets = v.round()),
+                ),
+                const Text(
+                  'You will manually select the exact squad from players who join — players are never auto-picked.',
+                  style: TextStyle(fontSize: 12, color: Colors.white70),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Create Room')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    try {
+      final match = await widget.appState.createOnlineMatch(
+        mode: GameMode.teamVTeam,
+        totalOvers: overs,
+        totalWickets: wickets,
+        playersPerTeam: playersPerTeam,
+        teamAId: widget.appState.myTeams.isNotEmpty ? widget.appState.myTeams.first.teamId : '',
+        teamAName: teamACtrl.text.trim(),
+      );
+      if (!mounted) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => TeamMatchRoomScreen(
+            appState: widget.appState,
+            matchId: match.matchId,
+          ),
+        ),
+      ).then((_) => _refreshTeamRooms(silent: false));
+    } on FirestoreException catch (fe) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not create team room: ${fe.friendlyMessage}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not create team room: $e')),
+        );
+      }
+    }
   }
 
   Future<void> _showCreateTeamDialog() async {
@@ -74,21 +225,29 @@ class _TeamVTeamScreenState extends State<TeamVTeamScreen> {
       ),
     );
     if (created == true && nameCtrl.text.trim().length >= 2) {
-      await widget.appState.createTeam(
-        name: nameCtrl.text.trim(),
-        logoId: selectedLogo,
-      );
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Team created! Share the invite code to recruit players.')),
+      try {
+        await widget.appState.createTeam(
+          name: nameCtrl.text.trim(),
+          logoId: selectedLogo,
         );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Team created! Share the invite code to recruit players.')),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not create team: $e')),
+          );
+        }
       }
     }
   }
 
   Future<void> _showCreateTeamTournamentDialog() async {
     final nameCtrl = TextEditingController();
-    final rulesCtrl = TextEditingController(text: '2 overs per match, 3 wickets, knockout semi-finals and final.');
+    final rulesCtrl = TextEditingController(text: '5 overs per match, knockout semi-finals and final.');
     String format = 'T20 Knockout';
     int teamCount = 4;
 
@@ -107,7 +266,7 @@ class _TeamVTeamScreenState extends State<TeamVTeamScreen> {
                 ),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
-                  value: format,
+                  initialValue: format,
                   decoration: const InputDecoration(labelText: 'Format'),
                   items: const [
                     DropdownMenuItem(value: 'T20 Knockout', child: Text('T20 Knockout')),
@@ -216,7 +375,16 @@ class _TeamVTeamScreenState extends State<TeamVTeamScreen> {
   Widget build(BuildContext context) {
     final teams = widget.appState.myTeams;
     return Scaffold(
-      appBar: AppBar(title: const Text('Team vs Team')),
+      appBar: AppBar(
+        title: const Text('Team vs Team'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh team rooms',
+            icon: const Icon(Icons.refresh),
+            onPressed: () => _refreshTeamRooms(silent: false),
+          ),
+        ],
+      ),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -231,41 +399,26 @@ class _TeamVTeamScreenState extends State<TeamVTeamScreen> {
                 ),
                 SizedBox(height: 4),
                 Text(
-                  'Create clubs, invite teammates, assign captains, chat, play Quick Team Matches, or run Team Tournaments.',
+                  'Manual captain squad selection (5v5, 7v7, 11v11), role assignment, team chat & tournaments.',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: Colors.white70),
                 ),
               ],
             ),
           ),
+          if (_roomError != null) ...[
+            const SizedBox(height: 12),
+            InfoBanner(
+              message: _roomError!,
+              icon: Icons.error_outline,
+              color: AppColors.wicketRed,
+            ),
+          ],
           const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  onPressed: () async {
-                    final match = await widget.appState.createOnlineMatch(
-                      mode: GameMode.teamVTeam,
-                      totalOvers: 3,
-                      totalWickets: 5,
-                      teamAId: teams.isNotEmpty ? teams.first.teamId : '',
-                    );
-                    if (!context.mounted) return;
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => OnlineMatchScreen(
-                          appState: widget.appState,
-                          matchId: match.matchId,
-                        ),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.flash_on),
-                  label: const Text('Quick Team Match'),
-                ),
-              ),
-            ],
+          ElevatedButton.icon(
+            onPressed: _showCreateTeamMatchDialog,
+            icon: const Icon(Icons.flash_on),
+            label: const Text('Create Team Match Room (Manual Squad)'),
           ),
           const SizedBox(height: 10),
           OutlinedButton.icon(
@@ -274,15 +427,53 @@ class _TeamVTeamScreenState extends State<TeamVTeamScreen> {
             label: const Text('Create Team Tournament'),
           ),
           const SizedBox(height: 18),
+          const Text(
+            'AVAILABLE TEAM MATCH ROOMS',
+            style: TextStyle(color: AppColors.trophyGold, fontWeight: FontWeight.w900, fontSize: 13),
+          ),
+          const SizedBox(height: 8),
+          if (_loadingRooms)
+            const Center(child: Padding(padding: EdgeInsets.all(14), child: CircularProgressIndicator()))
+          else if (_openTeamRooms.isEmpty)
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(16),
+                child: Text('No Rooms Available', textAlign: TextAlign.center, style: TextStyle(color: Colors.white70)),
+              ),
+            )
+          else
+            ..._openTeamRooms.map((m) => Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: ListTile(
+                    leading: AvatarBadge(avatarId: m.hostAvatarId, size: 42),
+                    title: Text('${m.hostName} • ${m.playersPerTeam}v${m.playersPerTeam}'),
+                    subtitle: Text('${m.totalOvers} ov • ${m.joinedPlayers.length} in pool • Code: ${m.inviteCode}'),
+                    trailing: ElevatedButton(
+                      style: ElevatedButton.styleFrom(minimumSize: const Size(74, 38)),
+                      onPressed: () async {
+                        await widget.appState.joinTeamMatchRoom(m);
+                        if (!context.mounted) return;
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => TeamMatchRoomScreen(
+                              appState: widget.appState,
+                              matchId: m.matchId,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('Join'),
+                    ),
+                  ),
+                )),
+          const SizedBox(height: 18),
           Row(
             children: [
-              Expanded(
+              const Expanded(
                 child: Text(
                   'MY TEAMS',
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: AppColors.trophyGold,
-                        fontWeight: FontWeight.w900,
-                      ),
+                  style: TextStyle(color: AppColors.trophyGold, fontWeight: FontWeight.w900, fontSize: 13),
                 ),
               ),
               TextButton.icon(

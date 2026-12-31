@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../config/firebase_config.dart';
 import '../data/commentary_catalog.dart';
 import '../models/commentary_models.dart';
 import '../models/match_models.dart';
@@ -12,6 +13,7 @@ import 'accessibility_service.dart';
 import 'commentary_service.dart';
 import 'firebase_auth_service.dart';
 import 'firestore_service.dart';
+import 'sound_service.dart';
 
 enum AppStage {
   loading,
@@ -27,6 +29,7 @@ class AppState extends ChangeNotifier {
   final FirestoreService firestore = FirestoreService();
   final CommentaryService commentary = CommentaryService();
   final AccessibilityService accessibility = AccessibilityService();
+  final DeviceMediaService media = DeviceMediaService();
 
   AppStage stage = AppStage.loading;
   bool isBusy = false;
@@ -61,7 +64,12 @@ class AppState extends ChangeNotifier {
 
     final prefs = await SharedPreferences.getInstance();
     final localVi = prefs.getBool(_viPrefKey) ?? false;
-    accessibility.configure(visuallyImpaired: localVi, audioFeedback: true);
+    accessibility.configure(
+      visuallyImpaired: localVi,
+      audioFeedback: true,
+      sharedSpeak: commentary.speakSystemMessage,
+      isCommentarySpeaking: () => commentary.isSpeakingRecently,
+    );
 
     try {
       final restored = await authService.restoreSession();
@@ -349,10 +357,12 @@ class AppState extends ChangeNotifier {
 
       try {
         final token = await _validIdToken();
+        final privPayload = updated.toMap();
+        if (!s.emailVerified) privPayload.remove('email');
         await firestore.setDocument(
           idToken: token,
           path: 'users_private/${s.uid}',
-          data: updated.toMap(),
+          data: privPayload,
           serverTimestampFields: ['updatedAt'],
         );
       } on FirestoreException catch (fe) {
@@ -455,10 +465,6 @@ class AppState extends ChangeNotifier {
   void _applyLocalServices() {
     final ps = privateSettings;
     if (ps == null) return;
-    accessibility.configure(
-      visuallyImpaired: ps.isVisuallyImpaired,
-      audioFeedback: ps.audioFeedbackEnabled,
-    );
     commentary.applySettings(
       enabled: ps.commentaryEnabled,
       languageCode: ps.commentaryLanguage,
@@ -466,6 +472,20 @@ class AppState extends ChangeNotifier {
       volume: ps.commentaryVolume,
       speed: ps.commentarySpeed,
       aiEndpoint: ps.aiCommentaryEndpoint,
+    );
+    media.configure(
+      sfxEnabled: ps.sfxEnabled,
+      sfxVolume: ps.sfxVolume,
+      audienceEnabled: ps.audienceEnabled,
+      audienceVolume: ps.audienceVolume,
+      vibrationEnabled: ps.vibrationEnabled,
+    );
+    accessibility.configure(
+      visuallyImpaired: ps.isVisuallyImpaired,
+      audioFeedback: ps.audioFeedbackEnabled,
+      vibration: ps.vibrationEnabled,
+      sharedSpeak: commentary.speakSystemMessage,
+      isCommentarySpeaking: () => commentary.isSpeakingRecently,
     );
   }
 
@@ -623,6 +643,7 @@ class AppState extends ChangeNotifier {
     _applyLocalServices();
     notifyListeners();
 
+    await _saveLocalPrivate(updated);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_viPrefKey, updated.isVisuallyImpaired);
     await prefs.setDouble(_scalePrefKey, updated.textScaleFactor);
@@ -631,10 +652,12 @@ class AppState extends ChangeNotifier {
     if (s == null) return;
     try {
       final token = await _validIdToken();
+      final payload = updated.toMap();
+      if (!s.emailVerified) payload.remove('email');
       await firestore.setDocument(
         idToken: token,
         path: 'users_private/${s.uid}',
-        data: updated.toMap(),
+        data: payload,
         serverTimestampFields: ['updatedAt'],
       );
     } catch (_) {}
@@ -766,18 +789,64 @@ class AppState extends ChangeNotifier {
         wickets: updatedStats['wickets'],
         highestScore: updatedStats['highestScore'],
       );
+      await _saveLocalProfile(profile!);
       matchHistory.insert(0, record);
       notifyListeners();
     } on FirestoreException catch (e) {
       // 409 ALREADY_EXISTS means this match was already recorded safely.
-      if (e.statusCode != 409) {
-        errorMessage = e.message;
+      if (e.statusCode == 409) return;
+      // If cloud rules aren't active yet, preserve real played stats locally with notice.
+      if (e.statusCode == 403 && !matchHistory.any((r) => r.recordId == recordId)) {
+        final isFifty = runsScored >= 50 && runsScored < 100 ? 1 : 0;
+        final isHundred = runsScored >= 100 ? 1 : 0;
+        profile = p.copyWith(
+          matchesPlayed: p.matchesPlayed + 1,
+          matchesWon: p.matchesWon + (result == 'won' ? 1 : 0),
+          matchesLost: p.matchesLost + (result == 'lost' ? 1 : 0),
+          runsScored: p.runsScored + runsScored,
+          fours: p.fours + fours,
+          sixes: p.sixes + sixes,
+          fifties: p.fifties + isFifty,
+          hundreds: p.hundreds + isHundred,
+          wickets: p.wickets + wicketsTaken,
+          highestScore: max(p.highestScore, runsScored),
+        );
+        await _saveLocalProfile(profile!);
+        matchHistory.insert(0, record);
+        cloudSyncNotice = 'Match stats saved locally. Deploy Firestore rules to sync across devices.';
+        notifyListeners();
+      } else {
+        errorMessage = e.friendlyMessage;
         notifyListeners();
       }
     } catch (_) {}
   }
 
-  // ---------------- ONLINE 1V1 MATCHMAKING & SYNC ----------------
+  Future<void> awardBadges(List<String> badges) async {
+    final p = profile;
+    final s = session;
+    if (p == null || s == null || badges.isEmpty) return;
+
+    final updated = Map<String, int>.from(p.earnedBadges);
+    for (final b in badges) {
+      updated[b] = (updated[b] ?? 0) + 1;
+    }
+    profile = p.copyWith(earnedBadges: updated);
+    await _saveLocalProfile(profile!);
+    notifyListeners();
+
+    try {
+      final token = await _validIdToken();
+      await firestore.updateDocument(
+        idToken: token,
+        path: 'users/${s.uid}',
+        data: {'earnedBadges': updated},
+        serverTimestampFields: ['updatedAt'],
+      );
+    } catch (_) {}
+  }
+
+  // ---------------- ONLINE 1V1 & TEAM ROOM MATCHMAKING & SYNC ----------------
 
   String _inviteCode() {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -792,93 +861,318 @@ class AppState extends ChangeNotifier {
     required GameMode mode,
     int totalOvers = 2,
     int totalWickets = 3,
+    int playersPerTeam = 1,
     String teamAId = '',
     String teamBId = '',
+    String teamAName = '',
+    String teamBName = '',
     String tournamentId = '',
   }) async {
-    final s = session!;
-    final p = profile!;
+    final s = session;
+    final p = profile;
+    if (s == null || p == null) {
+      throw const AuthException('Please sign in first before creating a room.');
+    }
     final token = await _validIdToken();
     final matchId = 'match_${DateTime.now().millisecondsSinceEpoch}_${_shortRand()}';
+    final inviteCode = _inviteCode();
     final now = DateTime.now().toUtc();
+    final isTeam = mode == GameMode.teamVTeam || playersPerTeam > 1;
+    final effectivePlayersPerTeam = isTeam ? playersPerTeam.clamp(2, 11) : 1;
+
     final match = OnlineMatch(
       matchId: matchId,
       mode: mode.key,
       status: 'waiting',
-      inviteCode: _inviteCode(),
+      inviteCode: inviteCode,
+      isPublic: true,
       hostUid: s.uid,
       hostName: p.displayName,
+      hostAvatarId: p.avatarId,
       guestUid: '',
       guestName: '',
+      guestAvatarId: '',
       totalOvers: totalOvers,
       totalWickets: totalWickets,
+      playersPerTeam: effectivePlayersPerTeam,
+      hostMove: -1,
+      guestMove: -1,
       participantIds: [s.uid],
+      joinedPlayers: [
+        RoomParticipant(
+          uid: s.uid,
+          name: p.displayName,
+          avatarId: p.avatarId,
+          team: isTeam ? '' : 'A',
+          role: 'Captain',
+        ),
+      ],
+      captainAUid: s.uid,
       teamAId: teamAId,
       teamBId: teamBId,
+      teamAName: teamAName.isEmpty ? '${p.displayName} XI' : teamAName,
+      teamBName: teamBName,
       tournamentId: tournamentId,
       createdAt: now,
       updatedAt: now,
     );
-    await firestore.setDocument(
+
+    final docBase =
+        'projects/${FirebaseConfig.projectId}/databases/${FirebaseConfig.databaseId}/documents';
+    final matchData = Map<String, dynamic>.from(match.toMap())
+      ..remove('createdAt')
+      ..remove('updatedAt');
+    await firestore.commitBatch(
       idToken: token,
-      path: 'matches/$matchId',
-      data: match.toMap(),
-      createOnly: true,
-      serverTimestampFields: ['createdAt', 'updatedAt'],
+      writes: [
+        {
+          'update': {
+            'name': '$docBase/matches/$matchId',
+            'fields': FirestoreService.encodeFields(matchData),
+          },
+          'updateTransforms': [
+            {'fieldPath': 'createdAt', 'setToServerValue': 'REQUEST_TIME'},
+            {'fieldPath': 'updatedAt', 'setToServerValue': 'REQUEST_TIME'},
+          ],
+          'currentDocument': {'exists': false},
+        },
+        {
+          'update': {
+            'name': '$docBase/match_invites/$inviteCode',
+            'fields': FirestoreService.encodeFields({
+              'inviteCode': inviteCode,
+              'matchId': matchId,
+              'hostUid': s.uid,
+              'hostName': p.displayName,
+              'totalOvers': totalOvers,
+              'totalWickets': totalWickets,
+              'mode': mode.key,
+              'matchCreatedAt': now,
+            }),
+          },
+          'updateTransforms': [
+            {'fieldPath': 'matchCreatedAt', 'setToServerValue': 'REQUEST_TIME'},
+            {'fieldPath': 'createdAt', 'setToServerValue': 'REQUEST_TIME'},
+          ],
+          'currentDocument': {'exists': false},
+        },
+      ],
     );
     return match;
   }
 
-  Future<List<OnlineMatch>> findWaitingMatches() async {
+  /// Queries real live public waiting rooms from Firestore using compositeFilter
+  /// (status == 'waiting' AND isPublic == true) so allow list rules pass cleanly.
+  Future<List<OnlineMatch>> findWaitingMatches({String? modeFilter}) async {
     final token = await _validIdToken();
     final docs = await firestore.queryCollection(
       idToken: token,
       collectionId: 'matches',
       whereField: 'status',
       whereValue: 'waiting',
-      limit: 20,
+      additionalFilters: [
+        {'field': 'isPublic', 'value': true},
+      ],
+      limit: 40,
     );
-    return docs
+    final myUid = session?.uid ?? '';
+    final list = docs
         .map((d) => OnlineMatch.fromMap(d.data, updateTime: d.updateTime))
-        .where((m) => m.hostUid != session?.uid)
-        .toList();
+        .where((m) {
+          if (m.isExpired) return false;
+          if (m.status != 'waiting') return false;
+          if (modeFilter != null && m.mode != modeFilter) return false;
+          if (!m.isTeamMatch && m.guestUid.isNotEmpty) return false;
+          if (!m.isTeamMatch && m.hostUid == myUid) return false;
+          if (m.isTeamMatch && m.participantIds.length >= m.maxParticipants) return false;
+          return true;
+        })
+        .toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    return list;
   }
 
+  /// Looks up a room via direct match_invites/{code} read (never lists private matches).
   Future<OnlineMatch?> findMatchByInviteCode(String code) async {
     final token = await _validIdToken();
-    final docs = await firestore.queryCollection(
+    final upper = code.trim().toUpperCase();
+    final inviteDoc = await firestore.getDocument(
       idToken: token,
-      collectionId: 'matches',
-      whereField: 'inviteCode',
-      whereValue: code.trim().toUpperCase(),
-      limit: 5,
+      path: 'match_invites/$upper',
     );
-    if (docs.isEmpty) return null;
-    final d = docs.first;
-    return OnlineMatch.fromMap(d.data, updateTime: d.updateTime);
+    if (inviteDoc == null) return null;
+    final matchId = '${inviteDoc.data['matchId'] ?? ''}';
+    if (matchId.isEmpty) return null;
+    final m = await fetchMatch(matchId);
+    if (m == null || m.status == 'abandoned') return null;
+    return m;
   }
 
+  /// Joins an open 1v1 room and transitions it to 'ready' so the host receives
+  /// an immediate update and can start the match cleanly.
   Future<OnlineMatch> joinOnlineMatch(OnlineMatch match) async {
     final s = session!;
     final p = profile!;
     final token = await _validIdToken();
     final participants = {...match.participantIds, s.uid}.toList();
-    final tossWinner = Random().nextBool() ? match.hostUid : s.uid;
+    final updatedPlayers = [
+      ...match.joinedPlayers.where((e) => e.uid != s.uid),
+      RoomParticipant(
+        uid: s.uid,
+        name: p.displayName,
+        avatarId: p.avatarId,
+        team: 'B',
+        role: 'Captain',
+      ),
+    ];
+
     await firestore.updateDocument(
       idToken: token,
       path: 'matches/${match.matchId}',
       data: {
         'guestUid': s.uid,
         'guestName': p.displayName,
+        'guestAvatarId': p.avatarId,
         'participantIds': participants,
-        'status': 'toss',
-        'tossWinnerUid': tossWinner,
+        'joinedPlayers': updatedPlayers.map((e) => e.toMap()).toList(),
+        'captainBUid': s.uid,
+        'status': 'ready',
+        'lastBallEvent': '${p.displayName} joined the room! Waiting for host to start.',
       },
       serverTimestampFields: ['updatedAt'],
       expectedUpdateTime: match.updateTime,
     );
     final refreshed = await fetchMatch(match.matchId);
-    return refreshed!;
+    return refreshed ?? match;
+  }
+
+  /// Adds an authenticated player to the Team Match eligible participants pool.
+  /// Players are NOT auto-selected into the squad — the captain selects manually.
+  Future<OnlineMatch> joinTeamMatchRoom(OnlineMatch match) async {
+    final s = session!;
+    final p = profile!;
+    final token = await _validIdToken();
+    if (match.participantIds.contains(s.uid)) return match;
+    final participants = {...match.participantIds, s.uid}.toList();
+    final updatedPlayers = [
+      ...match.joinedPlayers.where((e) => e.uid != s.uid),
+      RoomParticipant(
+        uid: s.uid,
+        name: p.displayName,
+        avatarId: p.avatarId,
+        team: '',
+        role: 'Player',
+      ),
+    ];
+    await firestore.updateDocument(
+      idToken: token,
+      path: 'matches/${match.matchId}',
+      data: {
+        'participantIds': participants,
+        'joinedPlayers': updatedPlayers.map((e) => e.toMap()).toList(),
+        'lastBallEvent': '${p.displayName} joined the player pool. Captain will select the squad.',
+      },
+      serverTimestampFields: ['updatedAt'],
+      expectedUpdateTime: match.updateTime,
+    );
+    final refreshed = await fetchMatch(match.matchId);
+    return refreshed ?? match;
+  }
+
+  /// Saves manual captain squad selections, roles, and confirmation status.
+  Future<OnlineMatch> updateTeamMatchSquad({
+    required OnlineMatch match,
+    required List<String> selectedTeamAUids,
+    required List<String> selectedTeamBUids,
+    required List<RoomParticipant> updatedParticipants,
+    required String captainAUid,
+    required String captainBUid,
+    required bool squadConfirmedA,
+    required bool squadConfirmedB,
+    String? teamBName,
+  }) async {
+    final token = await _validIdToken();
+    final effectiveGuestUid =
+        captainBUid.isNotEmpty && captainBUid != match.hostUid
+            ? captainBUid
+            : (selectedTeamBUids.isNotEmpty ? selectedTeamBUids.first : '');
+    final status = (squadConfirmedA &&
+            selectedTeamAUids.length == match.playersPerTeam &&
+            (!match.isTeamMatch || selectedTeamAUids.isNotEmpty))
+        ? 'ready'
+        : 'waiting';
+    final data = <String, dynamic>{
+      'selectedTeamAUids': selectedTeamAUids,
+      'selectedTeamBUids': selectedTeamBUids,
+      'joinedPlayers': updatedParticipants.map((e) => e.toMap()).toList(),
+      'captainAUid': captainAUid,
+      'captainBUid': effectiveGuestUid,
+      'guestUid': effectiveGuestUid,
+      'squadConfirmedA': squadConfirmedA,
+      'squadConfirmedB': squadConfirmedB,
+      'status': status,
+      if (teamBName != null && teamBName.trim().isNotEmpty) 'teamBName': teamBName.trim(),
+      'lastBallEvent': squadConfirmedA
+          ? 'Squad confirmed (${selectedTeamAUids.length}/${match.playersPerTeam} players). Ready to start!'
+          : 'Captain updated player selection (${selectedTeamAUids.length}/${match.playersPerTeam}).',
+    };
+    await firestore.updateDocument(
+      idToken: token,
+      path: 'matches/${match.matchId}',
+      data: data,
+      serverTimestampFields: ['updatedAt'],
+    );
+    final refreshed = await fetchMatch(match.matchId);
+    return refreshed ?? match;
+  }
+
+  /// Host-only transition from 'ready' -> 'toss' using deterministic immutable seed
+  /// (createdAt % 2) so the host cannot rig the coin flip.
+  Future<void> startMatchByHost(OnlineMatch match) async {
+    final s = session!;
+    if (match.hostUid != s.uid) {
+      throw const AuthException('Only the room host can start the match.');
+    }
+    final opponentUid = match.guestUid.isNotEmpty
+        ? match.guestUid
+        : (match.selectedTeamBUids.isNotEmpty
+            ? match.selectedTeamBUids.first
+            : '');
+    final evenSeed = match.createdAt.toUtc().millisecondsSinceEpoch % 2 == 0;
+    final tossWinner = (opponentUid.isNotEmpty && !evenSeed)
+        ? opponentUid
+        : match.hostUid;
+    final tossName = tossWinner == match.hostUid
+        ? match.hostName
+        : (match.guestName.isNotEmpty ? match.guestName : 'Opponent');
+    await updateMatchFields(match.matchId, {
+      'status': 'toss',
+      'tossWinnerUid': tossWinner,
+      'hostMove': -1,
+      'guestMove': -1,
+      'lastBallEvent': 'Match started! $tossName won the toss.',
+    });
+  }
+
+  Future<void> cancelOnlineMatch(OnlineMatch match) async {
+    final s = session;
+    if (s == null || match.hostUid != s.uid) return;
+    final token = await _validIdToken();
+    try {
+      if (match.status == 'waiting') {
+        await firestore.deleteDocument(idToken: token, path: 'matches/${match.matchId}');
+      } else {
+        await updateMatchFields(match.matchId, {
+          'status': 'abandoned',
+          'lastBallEvent': 'Room closed by host.',
+        });
+      }
+    } catch (_) {
+      await updateMatchFields(match.matchId, {
+        'status': 'abandoned',
+        'lastBallEvent': 'Room closed by host.',
+      });
+    }
   }
 
   Future<OnlineMatch?> fetchMatch(String matchId) async {

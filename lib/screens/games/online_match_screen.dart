@@ -5,10 +5,13 @@ import '../../config/app_theme.dart';
 import '../../models/commentary_models.dart';
 import '../../models/match_models.dart';
 import '../../services/app_state.dart';
+import '../../services/hand_cricket_engine.dart';
+import '../../services/match_awards.dart';
 import '../../widgets/common_widgets.dart';
 import '../../widgets/hand_cricket_pad.dart';
 import '../../widgets/live_commentator_sheet.dart';
 import '../../widgets/match_chat_sheet.dart';
+import 'match_scorecard_screen.dart';
 
 class OnlineMatchScreen extends StatefulWidget {
   final AppState appState;
@@ -29,14 +32,14 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
   Timer? _pollTimer;
   bool _submitting = false;
   bool _statsRecorded = false;
+  bool _crowdStarted = false;
+  String _prevStatus = '';
   String _latestCommentary = '';
   String _latestSpeaker = '';
   int _lastSeenRound = -1;
-  int _myRuns = 0;
-  int _myFours = 0;
-  int _mySixes = 0;
-  int _myWickets = 0;
-  int _myBallsFaced = 0;
+  int _lastPlayedAudioRound = -1;
+  int _mySubmittedMove = -1;
+  int _lastOppMoveNotified = -1;
 
   String get _myUid => widget.appState.session?.uid ?? '';
 
@@ -51,6 +54,7 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
   void dispose() {
     _pollTimer?.cancel();
     widget.appState.commentary.stop();
+    widget.appState.media.stopOnlineCrowd();
     super.dispose();
   }
 
@@ -58,45 +62,99 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
     try {
       final m = await widget.appState.fetchMatch(widget.matchId);
       if (!mounted || m == null) return;
+      final isHost = m.hostUid == _myUid;
+      final myServerMove = isHost ? m.hostMove : m.guestMove;
+      final oppServerMove = isHost ? m.guestMove : m.hostMove;
+
+      // Unlock local button guard once server resets move back to -1 for the new ball
+      if (myServerMove == -1 && m.roundNumber > _lastSeenRound) {
+        _mySubmittedMove = -1;
+      } else if (myServerMove >= 0) {
+        _mySubmittedMove = myServerMove;
+      }
+
+      // Notify host immediately when opponent joins room ('waiting' -> 'ready')
+      if (_prevStatus == 'waiting' && m.status == 'ready') {
+        await widget.appState.media.playRoomJoin();
+        if (mounted) {
+          widget.appState.accessibility.announce(
+            context,
+            '${m.guestName.isEmpty ? "Opponent" : m.guestName} joined your room! Tap Start Match when ready.',
+          );
+        }
+      }
+
+      // Start online stadium atmosphere once match goes live
+      if ((m.status == 'innings1' || m.status == 'innings2') && !_crowdStarted) {
+        _crowdStarted = true;
+        await widget.appState.media.startOnlineCrowd();
+        if (_prevStatus == 'toss' || _prevStatus == 'ready') {
+          await widget.appState.media.playMatchStart();
+        }
+      } else if ((m.status == 'completed' || m.status == 'abandoned') && _crowdStarted) {
+        _crowdStarted = false;
+        await widget.appState.media.stopOnlineCrowd();
+      }
+
+      // Vibrate batsman when opponent bowler locks in their delivery
+      final iAmBatting = m.currentBattingUid == _myUid;
+      if ((m.status == 'innings1' || m.status == 'innings2') &&
+          iAmBatting &&
+          oppServerMove >= 0 &&
+          myServerMove == -1 &&
+          _lastOppMoveNotified != m.roundNumber) {
+        _lastOppMoveNotified = m.roundNumber;
+        await widget.appState.media.vibrate('bowl');
+        await widget.appState.media.playBallDelivery();
+      }
+
       final prevRound = _lastSeenRound;
+      _prevStatus = m.status;
       setState(() => _match = m);
 
       if (m.roundNumber > prevRound && m.lastBallEvent.isNotEmpty) {
         _lastSeenRound = m.roundNumber;
-        if (prevRound >= 0) {
-          _triggerCommentaryForEvent(m);
+        if (prevRound >= 0 && _lastPlayedAudioRound != m.roundNumber) {
+          _lastPlayedAudioRound = m.roundNumber;
+          await _triggerAudioAndCommentary(m);
         }
       }
 
       if (m.status == 'completed' && !_statsRecorded) {
         _statsRecorded = true;
-        final isHost = m.hostUid == _myUid;
-        final oppName = isHost ? m.guestName : m.hostName;
-        final myResult = m.winnerUid.isEmpty
-            ? 'tied'
-            : (m.winnerUid == _myUid ? 'won' : 'lost');
-        final oppScore = m.currentInnings == 2
-            ? (m.currentBattingUid == _myUid ? m.innings1Runs : m.innings2Runs)
-            : 0;
-        await widget.appState.recordCompletedMatch(
-          matchId: m.matchId,
-          mode: GameModeX.fromKey(m.mode),
-          opponentName: oppName.isEmpty ? 'Opponent' : oppName,
-          result: myResult,
-          runsScored: _myRuns,
-          fours: _myFours,
-          sixes: _mySixes,
-          wicketsTaken: _myWickets,
-          ballsFaced: _myBallsFaced,
-          opponentScore: oppScore,
-          oversPlayed: m.formatOvers(m.currentBalls),
-        );
+        await _persistStatsAndBadges(m);
       }
     } catch (_) {}
   }
 
-  Future<void> _triggerCommentaryForEvent(OnlineMatch m) async {
+  Future<void> _triggerAudioAndCommentary(OnlineMatch m) async {
     final evtStr = m.lastBallEvent.toUpperCase();
+    final bool isWicket = evtStr.contains('OUT!');
+    final bool isSix = evtStr.contains('SIX!');
+    final bool isFive = evtStr.contains('FIVE!');
+    final bool isFour = evtStr.contains('FOUR!');
+    final bool isDot = evtStr.contains('DOT BALL!');
+
+    if (m.status == 'completed') {
+      await widget.appState.media.playMatchWin();
+      await widget.appState.media.vibrate('boundary');
+    } else if (isWicket) {
+      await widget.appState.media.playWicket(onlineCrowd: true);
+      await widget.appState.media.vibrate('wicket');
+    } else if (isSix || isFive) {
+      await widget.appState.media.playBoundarySix(onlineCrowd: true);
+      await widget.appState.media.vibrate('boundary');
+    } else if (isFour) {
+      await widget.appState.media.playBoundaryFour(onlineCrowd: true);
+      await widget.appState.media.vibrate('boundary');
+    } else if (isDot) {
+      await widget.appState.media.playDotDefense();
+      await widget.appState.media.vibrate('hit');
+    } else {
+      await widget.appState.media.playBatHit();
+      await widget.appState.media.vibrate('hit');
+    }
+
     CommentaryEventType evt = CommentaryEventType.oneRun;
     if (m.status == 'completed') {
       evt = m.winnerUid.isEmpty
@@ -104,12 +162,16 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
           : (m.winnerUid == _myUid
               ? CommentaryEventType.matchWon
               : CommentaryEventType.matchLost);
-    } else if (evtStr.contains('OUT')) {
+    } else if (isWicket) {
       evt = CommentaryEventType.wicket;
-    } else if (evtStr.contains('SIX')) {
+    } else if (isSix) {
       evt = CommentaryEventType.six;
-    } else if (evtStr.contains('FOUR')) {
+    } else if (isFive) {
+      evt = CommentaryEventType.fiveRuns;
+    } else if (isFour) {
       evt = CommentaryEventType.four;
+    } else if (isDot) {
+      evt = CommentaryEventType.dotBall;
     } else if (evtStr.contains('3 RUN')) {
       evt = CommentaryEventType.threeRuns;
     } else if (evtStr.contains('2 RUN')) {
@@ -130,8 +192,128 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
         _latestSpeaker = line.commentator.name;
         _latestCommentary = line.text;
       });
+      widget.appState.accessibility.announce(context, m.lastBallEvent);
     }
-    widget.appState.accessibility.announce(context, m.lastBallEvent);
+  }
+
+  MatchScorecard _buildScorecard(OnlineMatch m) {
+    final hostWon = m.winnerUid == m.hostUid;
+    final guestWon = m.winnerUid == m.guestUid;
+    final hostStats = PlayerMatchStats(
+      uid: m.hostUid,
+      name: m.hostName,
+      avatarId: m.hostAvatarId,
+      teamName: m.teamAName.isEmpty ? m.hostName : m.teamAName,
+      runs: m.hostRuns,
+      ballsFaced: m.hostBalls,
+      fours: m.hostFours,
+      sixes: m.hostSixes,
+      wickets: m.hostWickets,
+      ballsBowled: m.hostBallsBowled,
+      runsConceded: m.hostRunsConceded,
+      isWinner: hostWon,
+      isCaptain: true,
+    );
+    final guestStats = PlayerMatchStats(
+      uid: m.guestUid,
+      name: m.guestName.isEmpty ? 'Opponent' : m.guestName,
+      avatarId: m.guestAvatarId,
+      teamName: m.teamBName.isEmpty ? m.guestName : m.teamBName,
+      runs: m.guestRuns,
+      ballsFaced: m.guestBalls,
+      fours: m.guestFours,
+      sixes: m.guestSixes,
+      wickets: m.guestWickets,
+      ballsBowled: m.guestBallsBowled,
+      runsConceded: m.guestRunsConceded,
+      isWinner: guestWon,
+      isCaptain: true,
+    );
+    final players = [hostStats, guestStats];
+    final potm = MatchAwardsEngine.selectPlayerOfTheMatch(players);
+    final badges = MatchAwardsEngine.computeBadges(players);
+    final summary = m.winnerUid.isEmpty
+        ? 'Match tied (${m.innings1Runs} each).'
+        : '${m.winnerName} won the match!';
+
+    return MatchScorecard(
+      matchId: m.matchId,
+      modeLabel: GameModeX.fromKey(m.mode).displayName,
+      title: '${m.hostName} vs ${m.guestName.isEmpty ? "Opponent" : m.guestName}',
+      teamAName: m.hostName,
+      teamBName: m.guestName.isEmpty ? 'Opponent' : m.guestName,
+      teamARuns: m.hostRuns,
+      teamAWickets: m.guestWickets,
+      teamAOvers: m.formatOvers(m.hostBalls),
+      teamBRuns: m.guestRuns,
+      teamBWickets: m.hostWickets,
+      teamBOvers: m.formatOvers(m.guestBalls),
+      winnerName: m.winnerName,
+      resultSummary: summary,
+      playerStats: players,
+      fallOfWickets: m.fallOfWickets.map(FallOfWicket.fromMap).toList(),
+      playerOfTheMatch: potm,
+      badgesByUid: badges,
+      playedAt: DateTime.now().toUtc(),
+    );
+  }
+
+  Future<void> _persistStatsAndBadges(OnlineMatch m) async {
+    final isHost = m.hostUid == _myUid;
+    final oppName = isHost ? m.guestName : m.hostName;
+    final myResult = m.winnerUid.isEmpty
+        ? 'tied'
+        : (m.winnerUid == _myUid ? 'won' : 'lost');
+    await widget.appState.recordCompletedMatch(
+      matchId: m.matchId,
+      mode: GameModeX.fromKey(m.mode),
+      opponentName: oppName.isEmpty ? 'Opponent' : oppName,
+      result: myResult,
+      runsScored: isHost ? m.hostRuns : m.guestRuns,
+      fours: isHost ? m.hostFours : m.guestFours,
+      sixes: isHost ? m.hostSixes : m.guestSixes,
+      wicketsTaken: isHost ? m.hostWickets : m.guestWickets,
+      ballsFaced: isHost ? m.hostBalls : m.guestBalls,
+      opponentScore: isHost ? m.guestRuns : m.hostRuns,
+      oversPlayed: m.formatOvers(isHost ? m.hostBalls : m.guestBalls),
+    );
+    final sc = _buildScorecard(m);
+    final myBadges = sc.badgesByUid[_myUid] ?? const [];
+    if (myBadges.isNotEmpty) {
+      await widget.appState.awardBadges(myBadges);
+    }
+    if (mounted && sc.playerOfTheMatch != null) {
+      widget.appState.accessibility.announce(
+        context,
+        'Match complete! ${sc.resultSummary} Player of the Match is ${sc.playerOfTheMatch!.player.name}.',
+      );
+    }
+  }
+
+  Future<void> _startMatch() async {
+    final m = _match;
+    if (m == null) return;
+    setState(() => _submitting = true);
+    try {
+      await widget.appState.startMatchByHost(m);
+      await widget.appState.media.playMatchStart();
+      await _sync();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not start match: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  Future<void> _cancelRoom() async {
+    final m = _match;
+    if (m == null) return;
+    await widget.appState.cancelOnlineMatch(m);
+    if (mounted) Navigator.pop(context);
   }
 
   Future<void> _chooseToss(String choice) async {
@@ -144,6 +326,8 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
       'tossChoice': choice,
       'currentBattingUid': battingUid,
       'status': 'innings1',
+      'hostMove': -1,
+      'guestMove': -1,
       'lastBallEvent': '${widget.appState.profile?.displayName ?? "Player"} won toss and chose to $choice first.',
     });
     await _sync();
@@ -151,41 +335,49 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
 
   Future<void> _pickNumber(int number) async {
     final m = _match;
-    if (m == null || _submitting) return;
-    setState(() => _submitting = true);
+    if (m == null || _submitting || _mySubmittedMove >= 0) return;
+    if (!HandCricketRules.isValidPick(number)) return;
+
+    setState(() {
+      _submitting = true;
+      _mySubmittedMove = number;
+    });
     try {
       final isHost = m.hostUid == _myUid;
       final myField = isHost ? 'hostMove' : 'guestMove';
       final oppMove = isHost ? m.guestMove : m.hostMove;
 
-      // Always commit own move first so both hostMove > 0 && guestMove > 0
-      // holds strictly inside Firestore Security Rules before resolving.
+      // Play delivery sound & feedback immediately on bowling/batting submission
+      if (m.currentBattingUid != _myUid) {
+        await widget.appState.media.playBallDelivery();
+      }
+      await widget.appState.media.vibrate('tap');
+
+      // Commit own move first (cannot be changed once submitted)
       await widget.appState.updateMatchFields(m.matchId, {myField: number});
 
-      if (oppMove == 0) {
-        widget.appState.accessibility.announce(context, 'Selected $number. Waiting for opponent.');
+      if (oppMove == -1) {
+        if (mounted) {
+          widget.appState.accessibility.announce(
+            context,
+            'Selected $number. Locked in! Waiting for opponent.',
+          );
+        }
       } else {
-        // Refresh latest document token so resolution uses up-to-date state
+        // Refresh latest document so delivery resolves cleanly with exact 0,1,2,3,4,6 rules
         final fresh = await widget.appState.fetchMatch(m.matchId) ?? m;
         final hostPick = isHost ? number : oppMove;
         final guestPick = isHost ? oppMove : number;
         final hostBatting = fresh.currentBattingUid == fresh.hostUid;
         final batterPick = hostBatting ? hostPick : guestPick;
         final bowlerPick = hostBatting ? guestPick : hostPick;
-        final isWicket = batterPick == bowlerPick;
-        final runs = isWicket ? 0 : batterPick;
 
-        final iAmBatting = fresh.currentBattingUid == _myUid;
-        if (iAmBatting) {
-          _myBallsFaced++;
-          if (!isWicket) {
-            _myRuns += runs;
-            if (runs == 4) _myFours++;
-            if (runs == 6) _mySixes++;
-          }
-        } else if (isWicket) {
-          _myWickets++;
-        }
+        final outcome = HandCricketRules.resolveBall(
+          batterPick: batterPick,
+          bowlerPick: bowlerPick,
+        );
+        final isWicket = outcome.isWicket;
+        final runs = outcome.runs;
 
         int i1r = fresh.innings1Runs;
         int i1w = fresh.innings1Wickets;
@@ -199,6 +391,24 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
         String curBat = fresh.currentBattingUid;
         String winnerUid = fresh.winnerUid;
         String winnerName = fresh.winnerName;
+
+        int hRuns = fresh.hostRuns;
+        int hBalls = fresh.hostBalls;
+        int h4 = fresh.hostFours;
+        int h6 = fresh.hostSixes;
+        int hWkts = fresh.hostWickets;
+        int hBB = fresh.hostBallsBowled;
+        int hRC = fresh.hostRunsConceded;
+
+        int gRuns = fresh.guestRuns;
+        int gBalls = fresh.guestBalls;
+        int g4 = fresh.guestFours;
+        int g6 = fresh.guestSixes;
+        int gWkts = fresh.guestWickets;
+        int gBB = fresh.guestBallsBowled;
+        int gRC = fresh.guestRunsConceded;
+
+        final fowList = List<Map<String, dynamic>>.from(fresh.fallOfWickets);
 
         if (curInn == 1) {
           i1b++;
@@ -217,13 +427,48 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
         }
 
         final batterName = hostBatting ? fresh.hostName : fresh.guestName;
-        String eventText = isWicket
-            ? 'OUT! Both picked $batterPick — $batterName loses a wicket!'
-            : (runs == 6
-                ? 'SIX! $batterName smashed 6 runs!'
-                : (runs == 4
-                    ? 'FOUR! $batterName hit 4 runs!'
-                    : '$batterName scored $runs run${runs == 1 ? '' : 's'}!'));
+        if (hostBatting) {
+          hBalls++;
+          gBB++;
+          if (isWicket) {
+            gWkts++;
+          } else {
+            hRuns += runs;
+            gRC += runs;
+            if (runs == 4) h4++;
+            if (runs == 6) h6++;
+          }
+        } else {
+          gBalls++;
+          hBB++;
+          if (isWicket) {
+            hWkts++;
+          } else {
+            gRuns += runs;
+            hRC += runs;
+            if (runs == 4) g4++;
+            if (runs == 6) g6++;
+          }
+        }
+
+        if (isWicket) {
+          fowList.add(FallOfWicket(
+            innings: curInn,
+            wicketNumber: curInn == 1 ? i1w : i2w,
+            runsAtFall: curInn == 1 ? i1r : i2r,
+            overAtFall: fresh.formatOvers(curInn == 1 ? i1b : i2b),
+            batterName: batterName,
+          ).toMap());
+        }
+
+        String eventText = HandCricketRules.describeBall(
+          batterName: batterName,
+          batterPick: batterPick,
+          bowlerPick: bowlerPick,
+          isWicket: isWicket,
+          runs: runs,
+          isSpecialFive: outcome.isSpecialFive,
+        );
 
         if (curInn == 1 && (i1w >= fresh.totalWickets || i1b >= fresh.totalBalls)) {
           curInn = 2;
@@ -252,8 +497,8 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
         await widget.appState.updateMatchFields(
           fresh.matchId,
           {
-            'hostMove': 0,
-            'guestMove': 0,
+            'hostMove': -1,
+            'guestMove': -1,
             'roundNumber': fresh.roundNumber + 1,
             'innings1Runs': i1r,
             'innings1Wickets': i1w,
@@ -268,15 +513,31 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
             'winnerUid': winnerUid,
             'winnerName': winnerName,
             'lastBallEvent': eventText,
+            'hostRuns': hRuns,
+            'hostBalls': hBalls,
+            'hostFours': h4,
+            'hostSixes': h6,
+            'hostWickets': hWkts,
+            'hostBallsBowled': hBB,
+            'hostRunsConceded': hRC,
+            'guestRuns': gRuns,
+            'guestBalls': gBalls,
+            'guestFours': g4,
+            'guestSixes': g6,
+            'guestWickets': gWkts,
+            'guestBallsBowled': gBB,
+            'guestRunsConceded': gRC,
+            'fallOfWickets': fowList,
           },
           expectedUpdateTime: fresh.updateTime,
         );
       }
       await _sync();
     } catch (e) {
+      _mySubmittedMove = -1;
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Syncing move... please try again if needed.')),
+          SnackBar(content: Text('Syncing move — please retry ($e).')),
         );
       }
     } finally {
@@ -334,6 +595,7 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
 
     final isHost = m.hostUid == _myUid;
     final myMove = isHost ? m.hostMove : m.guestMove;
+    final effectiveMyMove = myMove >= 0 ? myMove : _mySubmittedMove;
     final oppName = isHost ? m.guestName : m.hostName;
     final iAmBatting = m.currentBattingUid == _myUid;
 
@@ -359,22 +621,31 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
           children: [
             if (m.status == 'waiting') ...[
               StadiumHeaderCard(
-                padding: const EdgeInsets.all(24),
+                padding: const EdgeInsets.all(22),
                 child: Column(
                   children: [
+                    AvatarBadge(avatarId: m.hostAvatarId, size: 64),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Host: ${m.hostName}',
+                      style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
+                    ),
+                    Text(
+                      'Match: ${m.totalOvers} Overs  •  Wickets: ${m.totalWickets}',
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                    const SizedBox(height: 12),
                     const CircularProgressIndicator(color: AppColors.trophyGold),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
                     const Text(
                       'Waiting for Opponent to Join...',
-                      style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
+                      style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
                     ),
-                    const SizedBox(height: 10),
-                    const Text('Share this invite code with your friend:'),
                     const SizedBox(height: 8),
                     SelectableText(
                       m.inviteCode,
                       style: const TextStyle(
-                        fontSize: 34,
+                        fontSize: 30,
                         fontWeight: FontWeight.w900,
                         letterSpacing: 4,
                         color: AppColors.trophyGold,
@@ -385,15 +656,78 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
                       onPressed: () {
                         Clipboard.setData(ClipboardData(text: m.inviteCode));
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Invite code copied!')),
+                          const SnackBar(content: Text('Room ID copied!')),
                         );
                       },
                       icon: const Icon(Icons.copy),
-                      label: const Text('Copy Invite Code'),
+                      label: const Text('Copy Room Code'),
+                    ),
+                    if (isHost) ...[
+                      const SizedBox(height: 10),
+                      TextButton.icon(
+                        onPressed: _cancelRoom,
+                        icon: const Icon(Icons.cancel_outlined, color: AppColors.wicketRed),
+                        label: const Text('Cancel Room', style: TextStyle(color: AppColors.wicketRed)),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ] else if (m.status == 'ready') ...[
+              StadiumHeaderCard(
+                padding: const EdgeInsets.all(22),
+                child: Column(
+                  children: [
+                    const Text('🤝', style: TextStyle(fontSize: 44)),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Both Players Joined!',
+                      style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        Column(
+                          children: [
+                            AvatarBadge(avatarId: m.hostAvatarId, size: 52),
+                            const SizedBox(height: 4),
+                            Text(m.hostName, style: const TextStyle(fontWeight: FontWeight.w700)),
+                            const Text('Host', style: TextStyle(fontSize: 11, color: AppColors.trophyGold)),
+                          ],
+                        ),
+                        const Text('VS', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: AppColors.trophyGold)),
+                        Column(
+                          children: [
+                            AvatarBadge(avatarId: m.guestAvatarId, size: 52),
+                            const SizedBox(height: 4),
+                            Text(m.guestName, style: const TextStyle(fontWeight: FontWeight.w700)),
+                            const Text('Joined', style: TextStyle(fontSize: 11, color: AppColors.brightTurf)),
+                          ],
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      '${m.totalOvers} Overs  •  ${m.totalWickets} Wickets',
+                      style: const TextStyle(color: Colors.white70),
                     ),
                   ],
                 ),
               ),
+              const SizedBox(height: 16),
+              if (isHost)
+                ElevatedButton.icon(
+                  onPressed: _submitting ? null : _startMatch,
+                  icon: const Icon(Icons.play_arrow),
+                  label: const Text('Start Match'),
+                )
+              else
+                const InfoBanner(
+                  message: 'Waiting for the host to tap Start Match...',
+                  icon: Icons.hourglass_top,
+                  color: AppColors.trophyGold,
+                ),
             ] else if (m.status == 'toss') ...[
               StadiumHeaderCard(
                 padding: const EdgeInsets.all(24),
@@ -423,36 +757,75 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
                   child: const Text('Bowl First'),
                 ),
               ],
-            ] else if (m.status == 'completed') ...[
-              StadiumHeaderCard(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  children: [
-                    Text(
-                      m.winnerUid == _myUid ? '🏆' : (m.winnerUid.isEmpty ? '🤝' : '🏏'),
-                      style: const TextStyle(fontSize: 52),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      m.winnerUid.isEmpty
-                          ? 'MATCH TIED!'
-                          : (m.winnerUid == _myUid ? 'YOU WON!' : '${m.winnerName} WON!'),
-                      style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w900),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'Innings 1: ${m.innings1Runs}/${m.innings1Wickets}  •  '
-                      'Innings 2: ${m.innings2Runs}/${m.innings2Wickets}',
-                      style: const TextStyle(color: AppColors.trophyGold, fontWeight: FontWeight.w700),
-                    ),
-                  ],
-                ),
+            ] else if (m.status == 'abandoned') ...[
+              const InfoBanner(
+                message: 'This room was cancelled or closed.',
+                icon: Icons.info_outline,
+                color: AppColors.wicketRed,
               ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 14),
               ElevatedButton(
                 onPressed: () => Navigator.pop(context),
-                child: const Text('Done'),
+                child: const Text('Back'),
               ),
+            ] else if (m.status == 'completed') ...[
+              Builder(builder: (ctx) {
+                final sc = _buildScorecard(m);
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    StadiumHeaderCard(
+                      padding: const EdgeInsets.all(22),
+                      child: Column(
+                        children: [
+                          Text(
+                            m.winnerUid == _myUid ? '🏆' : (m.winnerUid.isEmpty ? '🤝' : '🏏'),
+                            style: const TextStyle(fontSize: 52),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            m.winnerUid.isEmpty
+                                ? 'MATCH TIED!'
+                                : (m.winnerUid == _myUid ? 'YOU WON!' : '${m.winnerName} WON!'),
+                            style: const TextStyle(fontSize: 25, fontWeight: FontWeight.w900),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '${m.hostName}: ${m.hostRuns}/${m.guestWickets}  •  ${m.guestName}: ${m.guestRuns}/${m.hostWickets}',
+                            style: const TextStyle(color: AppColors.trophyGold, fontWeight: FontWeight.w700),
+                          ),
+                          if (sc.playerOfTheMatch != null) ...[
+                            const SizedBox(height: 10),
+                            Text(
+                              '🏅 Player of the Match: ${sc.playerOfTheMatch!.player.name}',
+                              style: const TextStyle(fontWeight: FontWeight.w800),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    ElevatedButton.icon(
+                      onPressed: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => MatchScorecardScreen(
+                            appState: widget.appState,
+                            scorecard: sc,
+                          ),
+                        ),
+                      ),
+                      icon: const Icon(Icons.assignment),
+                      label: const Text('View Full Scorecard & Download/Share'),
+                    ),
+                    const SizedBox(height: 10),
+                    OutlinedButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('Done'),
+                    ),
+                  ],
+                );
+              }),
             ] else ...[
               StadiumHeaderCard(
                 child: Column(
@@ -492,7 +865,7 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
                 InfoBanner(
                   message: m.lastBallEvent,
                   icon: Icons.sports_cricket,
-                  color: m.lastBallEvent.contains('OUT')
+                  color: m.lastBallEvent.contains('OUT!')
                       ? AppColors.wicketRed
                       : AppColors.brightTurf,
                 ),
@@ -519,10 +892,10 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
                 ),
               ],
               const SizedBox(height: 12),
-              if (myMove > 0)
+              if (effectiveMyMove >= 0)
                 InfoBanner(
-                  message: 'You picked $myMove! Waiting for $oppName to pick...',
-                  icon: Icons.hourglass_top,
+                  message: 'You picked $effectiveMyMove (locked)! Waiting for $oppName...',
+                  icon: Icons.lock,
                   color: AppColors.trophyGold,
                 )
               else

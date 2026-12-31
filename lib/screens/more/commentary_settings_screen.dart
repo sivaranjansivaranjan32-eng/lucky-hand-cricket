@@ -19,8 +19,15 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
   late List<String> _selectedIds;
   late double _volume;
   late double _speed;
+  late bool _sfxEnabled;
+  late double _sfxVolume;
+  late bool _audienceEnabled;
+  late double _audienceVolume;
+  late bool _vibrationEnabled;
   late TextEditingController _endpointCtrl;
   bool _saving = false;
+  bool _testing = false;
+  String _diagSummary = '';
 
   @override
   void initState() {
@@ -34,8 +41,29 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
           : CommentaryCatalog.defaultIdsForLanguage(_language),
     );
     _volume = ps?.commentaryVolume ?? 0.9;
-    _speed = ps?.commentarySpeed ?? 0.52;
+    _speed = ps?.commentarySpeed ?? 0.50;
+    _sfxEnabled = ps?.sfxEnabled ?? true;
+    _sfxVolume = ps?.sfxVolume ?? 0.85;
+    _audienceEnabled = ps?.audienceEnabled ?? true;
+    _audienceVolume = ps?.audienceVolume ?? 0.45;
+    _vibrationEnabled = ps?.vibrationEnabled ?? true;
     _endpointCtrl = TextEditingController(text: ps?.aiCommentaryEndpoint ?? '');
+    _initDiagnostics();
+  }
+
+  Future<void> _initDiagnostics() async {
+    await widget.appState.commentary.init();
+    if (!mounted) return;
+    final c = widget.appState.commentary;
+    final installed = CommentaryLanguage.values
+        .where(c.isLanguagePackInstalled)
+        .map((e) => e.englishName)
+        .join(', ');
+    setState(() {
+      _diagSummary =
+          'TTS Engine: ${c.activeEngine.isEmpty ? "System Default" : c.activeEngine}\n'
+          'Installed packs: ${installed.isEmpty ? "Fallback English (install voice packs in Android TTS settings)" : installed}';
+    });
   }
 
   @override
@@ -69,6 +97,36 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
     });
   }
 
+  Future<void> _previewVoice(CommentatorProfile c) async {
+    widget.appState.commentary.volume = _volume;
+    widget.appState.commentary.speechRate = _speed;
+    final diag = await widget.appState.commentary.previewVoice(c);
+    if (!mounted) return;
+    setState(() {});
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('${c.name}: ${diag.statusNote}')),
+    );
+  }
+
+  Future<void> _testAllSoundChannels() async {
+    setState(() => _testing = true);
+    try {
+      widget.appState.media.configure(
+        sfxEnabled: _sfxEnabled,
+        sfxVolume: _sfxVolume,
+        audienceEnabled: _audienceEnabled,
+        audienceVolume: _audienceVolume,
+        vibrationEnabled: _vibrationEnabled,
+      );
+      await widget.appState.media.vibrate('boundary');
+      await widget.appState.media.playBoundarySix(onlineCrowd: true);
+      final first = CommentaryCatalog.byId(_selectedIds.first);
+      await _previewVoice(first);
+    } finally {
+      if (mounted) setState(() => _testing = false);
+    }
+  }
+
   Future<void> _save() async {
     final ps = widget.appState.privateSettings;
     if (ps == null) return;
@@ -80,13 +138,18 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
         selectedCommentators: _selectedIds.take(3).toList(),
         commentaryVolume: _volume,
         commentarySpeed: _speed,
+        sfxEnabled: _sfxEnabled,
+        sfxVolume: _sfxVolume,
+        audienceEnabled: _audienceEnabled,
+        audienceVolume: _audienceVolume,
+        vibrationEnabled: _vibrationEnabled,
         aiCommentaryEndpoint: _endpointCtrl.text.trim(),
       ),
     );
     if (!mounted) return;
     setState(() => _saving = false);
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Commentary settings saved as your default preferences!')),
+      const SnackBar(content: Text('Commentary, sound effects, audience & vibration settings saved!')),
     );
   }
 
@@ -94,9 +157,10 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
   Widget build(BuildContext context) {
     final available = CommentaryCatalog.forLanguage(_language);
     final selectedProfiles = _selectedIds.map(CommentaryCatalog.byId).toList();
+    final langReady = widget.appState.commentary.isLanguagePackInstalled(_language);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Commentary Settings')),
+      appBar: AppBar(title: const Text('Commentary & Audio Settings')),
       body: ListView(
         padding: const EdgeInsets.all(18),
         children: [
@@ -112,12 +176,14 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
                     fontSize: 15,
                   ),
                 ),
-                const SizedBox(height: 8),
-                const Text(
-                  'Selected Commentators (up to 3):',
-                  style: TextStyle(color: Colors.white70, fontSize: 13),
+                const SizedBox(height: 4),
+                Text(
+                  langReady
+                      ? '✅ Native ${_language.englishName} voice pack detected on this device.'
+                      : '⚠️ ${_language.englishName} TTS pack not detected — English fallback active. Install in Android Settings → Text-to-speech output for native speech.',
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
                   runSpacing: 6,
@@ -131,12 +197,20 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 16),
+          if (_diagSummary.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            InfoBanner(
+              message: _diagSummary,
+              icon: Icons.record_voice_over,
+              color: AppColors.boundaryBlue,
+            ),
+          ],
+          const SizedBox(height: 14),
           Card(
             child: SwitchListTile(
-              title: const Text('Enable AI Commentary'),
+              title: const Text('Enable Live Match Commentary'),
               subtitle: const Text(
-                'Active in One vs One, Team vs Team, and BCC Tournament matches',
+                'Active in Computer Practice, One vs One, Team vs Team, and BCC Tournament matches',
               ),
               value: _enabled,
               onChanged: (v) => setState(() => _enabled = v),
@@ -159,19 +233,15 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
               );
             }).toList(),
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 16),
           Text(
             'Select Commentators (${_selectedIds.length}/3)',
             style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
           ),
-          const SizedBox(height: 4),
-          const Text(
-            'Tap Preview to hear each voice profile. Three defaults are auto-assigned.',
-            style: TextStyle(color: Colors.white60, fontSize: 12.5),
-          ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           ...available.map((c) {
             final isSel = _selectedIds.contains(c.id);
+            final diag = widget.appState.commentary.diagnostics[c.id];
             return Card(
               margin: const EdgeInsets.only(bottom: 8),
               child: CheckboxListTile(
@@ -181,26 +251,26 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
                   '${c.name} (${c.genderLabel})',
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
-                subtitle: Text(c.style),
+                subtitle: Text(
+                  diag == null ? c.style : '${c.style}\n${diag.statusNote}',
+                ),
                 secondary: IconButton(
-                  tooltip: 'Preview ${c.name} voice',
-                  icon: const Icon(Icons.play_circle_fill, color: AppColors.trophyGold, size: 30),
-                  onPressed: () {
-                    widget.appState.commentary.volume = _volume;
-                    widget.appState.commentary.speechRate = _speed;
-                    widget.appState.commentary.previewVoice(c);
-                  },
+                  tooltip: 'Test and preview ${c.name} voice',
+                  icon: const Icon(Icons.play_circle_fill, color: AppColors.trophyGold, size: 32),
+                  onPressed: () => _previewVoice(c),
                 ),
               ),
             );
           }),
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(14),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  const Text('Separate Audio & Vibration Controls', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                  const SizedBox(height: 10),
                   Text('Commentary Volume: ${(_volume * 100).round()}%'),
                   Slider(
                     value: _volume,
@@ -209,7 +279,6 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
                     divisions: 10,
                     onChanged: (v) => setState(() => _volume = v),
                   ),
-                  const SizedBox(height: 8),
                   Text('Commentary Speed: ${_speed.toStringAsFixed(2)}x'),
                   Slider(
                     value: _speed,
@@ -217,6 +286,43 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
                     max: 1.0,
                     divisions: 14,
                     onChanged: (v) => setState(() => _speed = v),
+                  ),
+                  const Divider(),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Cricket Sound Effects (Bat, Ball, Wicket)'),
+                    value: _sfxEnabled,
+                    onChanged: (v) => setState(() => _sfxEnabled = v),
+                  ),
+                  Text('Cricket SFX Volume: ${(_sfxVolume * 100).round()}%'),
+                  Slider(
+                    value: _sfxVolume,
+                    min: 0.0,
+                    max: 1.0,
+                    divisions: 10,
+                    onChanged: (v) => setState(() => _sfxVolume = v),
+                  ),
+                  const Divider(),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Online Audience & Stadium Cheering'),
+                    value: _audienceEnabled,
+                    onChanged: (v) => setState(() => _audienceEnabled = v),
+                  ),
+                  Text('Audience / Crowd Volume: ${(_audienceVolume * 100).round()}%'),
+                  Slider(
+                    value: _audienceVolume,
+                    min: 0.0,
+                    max: 1.0,
+                    divisions: 10,
+                    onChanged: (v) => setState(() => _audienceVolume = v),
+                  ),
+                  const Divider(),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Vibration Feedback (Bowling, Boundaries, Wickets)'),
+                    value: _vibrationEnabled,
+                    onChanged: (v) => setState(() => _vibrationEnabled = v),
                   ),
                 ],
               ),
@@ -231,20 +337,17 @@ class _CommentarySettingsScreenState extends State<CommentarySettingsScreen> {
               helperText: 'Accepts JSON POST {language, commentatorName, event, score} -> {text}',
             ),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 18),
           ElevatedButton.icon(
             onPressed: _saving ? null : _save,
             icon: const Icon(Icons.save),
-            label: Text(_saving ? 'Saving...' : 'Save Commentary Preferences'),
+            label: Text(_saving ? 'Saving...' : 'Save Audio & Commentary Settings'),
           ),
           const SizedBox(height: 10),
           OutlinedButton.icon(
-            onPressed: () {
-              final first = CommentaryCatalog.byId(_selectedIds.first);
-              widget.appState.commentary.previewVoice(first);
-            },
+            onPressed: _testing ? null : _testAllSoundChannels,
             icon: const Icon(Icons.volume_up),
-            label: const Text('Preview Selected Voice'),
+            label: const Text('Test Sound, Crowd, Vibration & Voice'),
           ),
         ],
       ),

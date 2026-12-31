@@ -4,10 +4,102 @@ import '../models/match_models.dart';
 enum TossOutcome { playerWon, computerWon }
 enum InningsPhase { setup, toss, tossChoice, innings1, innings2, completed }
 
+/// Shared reference number-selection rules used across Computer, 1v1, Team, and BCC matches.
+/// Selectable numbers: 0, 1, 2, 3, 4, 6 (no 5).
+/// - Matching picks -> OUT
+/// - Bowler selects 6 AND Batsman selects 0 -> 5 runs
+/// - Batsman selects 0 (and bowler != 6) -> 0 runs (defense / dot ball)
+/// - Any other non-matching pair -> batsman scores their selected number (1, 2, 3, 4, or 6)
+class HandCricketRules {
+  HandCricketRules._();
+
+  static const List<int> selectableNumbers = [0, 1, 2, 3, 4, 6];
+  static const int unsubmittedMove = -1;
+
+  static bool isValidPick(int n) => selectableNumbers.contains(n);
+
+  static ({bool isWicket, int runs, bool isSpecialFive}) resolveBall({
+    required int batterPick,
+    required int bowlerPick,
+  }) {
+    if (batterPick == bowlerPick) {
+      return (isWicket: true, runs: 0, isSpecialFive: false);
+    }
+    if (bowlerPick == 6 && batterPick == 0) {
+      return (isWicket: false, runs: 5, isSpecialFive: true);
+    }
+    if (batterPick == 0) {
+      return (isWicket: false, runs: 0, isSpecialFive: false);
+    }
+    return (isWicket: false, runs: batterPick, isSpecialFive: false);
+  }
+
+  static String describeBall({
+    required String batterName,
+    required int batterPick,
+    required int bowlerPick,
+    required bool isWicket,
+    required int runs,
+    required bool isSpecialFive,
+  }) {
+    if (isWicket) {
+      return 'OUT! Both picked $batterPick — $batterName loses a wicket!';
+    }
+    if (isSpecialFive) {
+      return 'FIVE! Bowler picked 6 and $batterName played 0 — 5 bonus runs!';
+    }
+    if (runs == 0) {
+      return 'DOT BALL! $batterName defended safely (bowler picked $bowlerPick).';
+    }
+    if (runs == 6) {
+      return 'SIX! $batterName smashed 6 runs (bowler picked $bowlerPick)!';
+    }
+    if (runs == 4) {
+      return 'FOUR! $batterName cracked 4 runs (bowler picked $bowlerPick)!';
+    }
+    return '$batterName scored $runs run${runs == 1 ? '' : 's'} (bowler picked $bowlerPick).';
+  }
+}
+
+class FallOfWicket {
+  final int innings;
+  final int wicketNumber;
+  final int runsAtFall;
+  final String overAtFall;
+  final String batterName;
+
+  const FallOfWicket({
+    required this.innings,
+    required this.wicketNumber,
+    required this.runsAtFall,
+    required this.overAtFall,
+    required this.batterName,
+  });
+
+  String format() => '$runsAtFall-$wicketNumber ($batterName, $overAtFall ov)';
+
+  Map<String, dynamic> toMap() => {
+        'innings': innings,
+        'wicketNumber': wicketNumber,
+        'runsAtFall': runsAtFall,
+        'overAtFall': overAtFall,
+        'batterName': batterName,
+      };
+
+  factory FallOfWicket.fromMap(Map<String, dynamic> m) => FallOfWicket(
+        innings: m['innings'] is int ? m['innings'] : int.tryParse('${m['innings']}') ?? 1,
+        wicketNumber: m['wicketNumber'] is int ? m['wicketNumber'] : int.tryParse('${m['wicketNumber']}') ?? 1,
+        runsAtFall: m['runsAtFall'] is int ? m['runsAtFall'] : int.tryParse('${m['runsAtFall']}') ?? 0,
+        overAtFall: '${m['overAtFall'] ?? '0.0'}',
+        batterName: '${m['batterName'] ?? 'Batter'}',
+      );
+}
+
 class BallDeliveryResult {
   final int batterPick;
   final int bowlerPick;
   final bool isWicket;
+  final bool isSpecialFive;
   final int runsScored;
   final bool hitFifty;
   final bool hitHundred;
@@ -19,6 +111,7 @@ class BallDeliveryResult {
     required this.batterPick,
     required this.bowlerPick,
     required this.isWicket,
+    this.isSpecialFive = false,
     required this.runsScored,
     required this.hitFifty,
     required this.hitHundred,
@@ -57,8 +150,17 @@ class HandCricketEngine {
   int playerSixes = 0;
   int playerBallsFaced = 0;
   int playerWicketsTaken = 0;
+  int playerBallsBowled = 0;
+  int playerRunsConceded = 0;
+
   int opponentRuns = 0;
+  int opponentFours = 0;
+  int opponentSixes = 0;
+  int opponentBallsFaced = 0;
   int opponentWicketsLost = 0;
+  int opponentWicketsTaken = 0;
+  int opponentBallsBowled = 0;
+  int opponentRunsConceded = 0;
 
   bool _playerFiftyAnnounced = false;
   bool _playerHundredAnnounced = false;
@@ -69,6 +171,7 @@ class HandCricketEngine {
 
   final List<int> _playerHistory = [];
   final List<String> ballLog = [];
+  final List<FallOfWicket> fallOfWickets = [];
 
   HandCricketEngine({
     this.totalOvers = 2,
@@ -86,8 +189,11 @@ class HandCricketEngine {
 
   static String formatOvers(int balls) => '${balls ~/ 6}.${balls % 6}';
 
+  int _randomSelectable() =>
+      HandCricketRules.selectableNumbers[_rng.nextInt(HandCricketRules.selectableNumbers.length)];
+
   TossOutcome performToss({required bool playerCalledOdd, required int playerNumber}) {
-    final compNum = 1 + _rng.nextInt(6);
+    final compNum = _randomSelectable();
     final sum = playerNumber + compNum;
     final isOdd = sum.isOdd;
     final won = (playerCalledOdd == isOdd);
@@ -95,7 +201,6 @@ class HandCricketEngine {
     if (won) {
       phase = InningsPhase.tossChoice;
     } else {
-      // Computer randomly chooses bat or bowl (slightly favors chasing on Hard)
       final compBats = difficulty == ComputerDifficulty.hard
           ? _rng.nextDouble() < 0.4
           : _rng.nextBool();
@@ -114,36 +219,41 @@ class HandCricketEngine {
 
   int _pickComputerNumber({required bool computerIsBowling}) {
     if (difficulty == ComputerDifficulty.easy || _playerHistory.length < 3) {
-      return 1 + _rng.nextInt(6);
+      return _randomSelectable();
     }
 
-    // Frequency distribution of player's recent choices
     final window = difficulty == ComputerDifficulty.hard
         ? _playerHistory.reversed.take(12).toList()
         : _playerHistory.reversed.take(6).toList();
-    final freq = List<int>.filled(7, 0);
+    final freq = <int, int>{for (final n in HandCricketRules.selectableNumbers) n: 0};
     for (final v in window) {
-      if (v >= 1 && v <= 6) freq[v]++;
+      if (freq.containsKey(v)) freq[v] = freq[v]! + 1;
     }
 
-    int mostCommon = 1;
-    for (int i = 2; i <= 6; i++) {
-      if (freq[i] > freq[mostCommon]) mostCommon = i;
+    int mostCommon = HandCricketRules.selectableNumbers.first;
+    for (final n in HandCricketRules.selectableNumbers) {
+      if (freq[n]! > freq[mostCommon]!) mostCommon = n;
     }
 
     if (computerIsBowling) {
-      // Try matching player's frequent pick to take a wicket
-      final matchChance = difficulty == ComputerDifficulty.hard ? 0.36 : 0.24;
+      final matchChance = difficulty == ComputerDifficulty.hard ? 0.34 : 0.22;
       if (_rng.nextDouble() < matchChance) return mostCommon;
-      return 1 + _rng.nextInt(6);
+      // Avoid bowling 6 excessively if player loves 0
+      final pool = (freq[0]! >= 2 && _rng.nextDouble() < 0.5)
+          ? [0, 1, 2, 3, 4]
+          : HandCricketRules.selectableNumbers;
+      return pool[_rng.nextInt(pool.length)];
     } else {
-      // Computer is batting: favor 4, 5, 6 while avoiding player's most likely bowling pick
-      final candidates = [1, 2, 3, 4, 5, 6]
+      // Computer is batting: favor 4, 6 (or 0 counter when player frequently bowls 6!)
+      if (mostCommon == 6 && difficulty != ComputerDifficulty.easy && _rng.nextDouble() < 0.45) {
+        return 0;
+      }
+      final candidates = HandCricketRules.selectableNumbers
           .where((n) => n != mostCommon)
           .toList();
       final highBias = difficulty == ComputerDifficulty.hard ? 0.65 : 0.45;
       if (_rng.nextDouble() < highBias) {
-        final highs = candidates.where((n) => n >= 4).toList();
+        final highs = candidates.where((n) => n == 4 || n == 6).toList();
         if (highs.isNotEmpty) return highs[_rng.nextInt(highs.length)];
       }
       return candidates[_rng.nextInt(candidates.length)];
@@ -151,13 +261,18 @@ class HandCricketEngine {
   }
 
   BallDeliveryResult playBall(int playerPick) {
+    final safePlayerPick = HandCricketRules.isValidPick(playerPick) ? playerPick : 0;
     final compPick = _pickComputerNumber(computerIsBowling: isPlayerBatting);
-    _playerHistory.add(playerPick);
+    _playerHistory.add(safePlayerPick);
 
-    final batterPick = isPlayerBatting ? playerPick : compPick;
-    final bowlerPick = isPlayerBatting ? compPick : playerPick;
-    final isWicket = batterPick == bowlerPick;
-    final runs = isWicket ? 0 : batterPick;
+    final batterPick = isPlayerBatting ? safePlayerPick : compPick;
+    final bowlerPick = isPlayerBatting ? compPick : safePlayerPick;
+    final outcome = HandCricketRules.resolveBall(
+      batterPick: batterPick,
+      bowlerPick: bowlerPick,
+    );
+    final isWicket = outcome.isWicket;
+    final runs = outcome.runs;
 
     if (currentInnings == 1) {
       innings1Balls++;
@@ -177,11 +292,16 @@ class HandCricketEngine {
 
     bool hitFifty = false;
     bool hitHundred = false;
+    final actor = isPlayerBatting ? playerName : opponentName;
 
     if (isPlayerBatting) {
       playerBallsFaced++;
-      if (!isWicket) {
+      opponentBallsBowled++;
+      if (isWicket) {
+        opponentWicketsTaken++;
+      } else {
         playerRuns += runs;
+        opponentRunsConceded += runs;
         if (runs == 4) playerFours++;
         if (runs == 6) playerSixes++;
         if (!_playerFiftyAnnounced && playerRuns >= 50) {
@@ -194,22 +314,37 @@ class HandCricketEngine {
         }
       }
     } else {
+      opponentBallsFaced++;
+      playerBallsBowled++;
       if (isWicket) {
         playerWicketsTaken++;
         opponentWicketsLost++;
       } else {
         opponentRuns += runs;
+        playerRunsConceded += runs;
+        if (runs == 4) opponentFours++;
+        if (runs == 6) opponentSixes++;
       }
     }
 
-    final actor = isPlayerBatting ? playerName : opponentName;
-    final desc = isWicket
-        ? 'OUT! Both picked $batterPick — $actor loses a wicket!'
-        : (runs == 6
-            ? 'SIX! $actor smashed 6 runs (bowler picked $bowlerPick).'
-            : (runs == 4
-                ? 'FOUR! $actor cracked 4 runs (bowler picked $bowlerPick).'
-                : '$actor scored $runs run${runs == 1 ? '' : 's'} (bowler picked $bowlerPick).'));
+    if (isWicket) {
+      fallOfWickets.add(FallOfWicket(
+        innings: currentInnings,
+        wicketNumber: currentWickets,
+        runsAtFall: currentRuns,
+        overAtFall: formatOvers(currentBalls),
+        batterName: actor,
+      ));
+    }
+
+    final desc = HandCricketRules.describeBall(
+      batterName: actor,
+      batterPick: batterPick,
+      bowlerPick: bowlerPick,
+      isWicket: isWicket,
+      runs: runs,
+      isSpecialFive: outcome.isSpecialFive,
+    );
 
     ballLog.insert(0, '${formatOvers(currentBalls)} — $desc');
     if (ballLog.length > 40) ballLog.removeLast();
@@ -239,6 +374,7 @@ class HandCricketEngine {
       batterPick: batterPick,
       bowlerPick: bowlerPick,
       isWicket: isWicket,
+      isSpecialFive: outcome.isSpecialFive,
       runsScored: runs,
       hitFifty: hitFifty,
       hitHundred: hitHundred,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../config/firebase_config.dart';
@@ -6,8 +7,22 @@ class FirestoreException implements Exception {
   final int statusCode;
   final String message;
   const FirestoreException(this.statusCode, this.message);
+
+  String get friendlyMessage {
+    if (statusCode == 403) {
+      return 'Cloud database permission denied (403). Firestore security rules must be deployed on strategic-purpose-w3zd3 / lucky-hand-cricket-db.';
+    }
+    if (statusCode == 409) {
+      return 'This record was already created or updated by another player. Please refresh and try again.';
+    }
+    if (statusCode == 401) {
+      return 'Your session expired. Please sign out and sign in again.';
+    }
+    return message;
+  }
+
   @override
-  String toString() => 'Firestore error ($statusCode): $message';
+  String toString() => 'Firestore error ($statusCode): $friendlyMessage';
 }
 
 class FirestoreDoc {
@@ -23,8 +38,10 @@ class FirestoreDoc {
 }
 
 /// Pure-Dart client for the named Firestore Enterprise database (`lucky-hand-cricket-db`).
-/// Handles typed Firestore REST Value encoding/decoding, queries, and atomic server timestamps.
+/// Handles typed Firestore REST Value encoding/decoding, queries, timeouts, and atomic server timestamps.
 class FirestoreService {
+  static const Duration _timeout = Duration(seconds: 15);
+
   Map<String, String> _headers(String idToken) => {
         'Authorization': 'Bearer $idToken',
         'Content-Type': 'application/json',
@@ -123,7 +140,7 @@ class FirestoreService {
     required String path,
   }) async {
     final uri = Uri.parse('${FirebaseConfig.firestoreDocumentsBase}/$path');
-    final res = await http.get(uri, headers: _headers(idToken));
+    final res = await http.get(uri, headers: _headers(idToken)).timeout(_timeout);
     if (res.statusCode == 404) return null;
     if (res.statusCode != 200) {
       throw FirestoreException(res.statusCode, _extractErr(res.body));
@@ -163,13 +180,15 @@ class FirestoreService {
     };
 
     final uri = Uri.parse(FirebaseConfig.firestoreCommitUrl);
-    final res = await http.post(
-      uri,
-      headers: _headers(idToken),
-      body: jsonEncode({
-        'writes': [write]
-      }),
-    );
+    final res = await http
+        .post(
+          uri,
+          headers: _headers(idToken),
+          body: jsonEncode({
+            'writes': [write]
+          }),
+        )
+        .timeout(_timeout);
     if (res.statusCode != 200) {
       throw FirestoreException(res.statusCode, _extractErr(res.body));
     }
@@ -206,13 +225,32 @@ class FirestoreService {
     };
 
     final uri = Uri.parse(FirebaseConfig.firestoreCommitUrl);
-    final res = await http.post(
-      uri,
-      headers: _headers(idToken),
-      body: jsonEncode({
-        'writes': [write]
-      }),
-    );
+    final res = await http
+        .post(
+          uri,
+          headers: _headers(idToken),
+          body: jsonEncode({
+            'writes': [write]
+          }),
+        )
+        .timeout(_timeout);
+    if (res.statusCode != 200) {
+      throw FirestoreException(res.statusCode, _extractErr(res.body));
+    }
+  }
+
+  Future<void> commitBatch({
+    required String idToken,
+    required List<Map<String, dynamic>> writes,
+  }) async {
+    final uri = Uri.parse(FirebaseConfig.firestoreCommitUrl);
+    final res = await http
+        .post(
+          uri,
+          headers: _headers(idToken),
+          body: jsonEncode({'writes': writes}),
+        )
+        .timeout(_timeout);
     if (res.statusCode != 200) {
       throw FirestoreException(res.statusCode, _extractErr(res.body));
     }
@@ -223,7 +261,7 @@ class FirestoreService {
     required String path,
   }) async {
     final uri = Uri.parse('${FirebaseConfig.firestoreDocumentsBase}/$path');
-    final res = await http.delete(uri, headers: _headers(idToken));
+    final res = await http.delete(uri, headers: _headers(idToken)).timeout(_timeout);
     if (res.statusCode != 200 && res.statusCode != 404) {
       throw FirestoreException(res.statusCode, _extractErr(res.body));
     }
@@ -236,6 +274,7 @@ class FirestoreService {
     String? whereField,
     String whereOp = 'EQUAL',
     dynamic whereValue,
+    List<Map<String, dynamic>> additionalFilters = const [],
     String? orderByField,
     bool descending = false,
     int limit = 50,
@@ -251,12 +290,33 @@ class FirestoreService {
       'limit': limit,
     };
 
+    final filters = <Map<String, dynamic>>[];
     if (whereField != null) {
-      query['where'] = {
+      filters.add({
         'fieldFilter': {
           'field': {'fieldPath': whereField},
           'op': whereOp,
           'value': encodeValue(whereValue),
+        }
+      });
+    }
+    for (final f in additionalFilters) {
+      filters.add({
+        'fieldFilter': {
+          'field': {'fieldPath': f['field']},
+          'op': f['op'] ?? 'EQUAL',
+          'value': encodeValue(f['value']),
+        }
+      });
+    }
+
+    if (filters.length == 1) {
+      query['where'] = filters.first;
+    } else if (filters.length > 1) {
+      query['where'] = {
+        'compositeFilter': {
+          'op': 'AND',
+          'filters': filters,
         }
       };
     }
@@ -270,11 +330,13 @@ class FirestoreService {
       ];
     }
 
-    final res = await http.post(
-      Uri.parse(baseUrl),
-      headers: _headers(idToken),
-      body: jsonEncode({'structuredQuery': query}),
-    );
+    final res = await http
+        .post(
+          Uri.parse(baseUrl),
+          headers: _headers(idToken),
+          body: jsonEncode({'structuredQuery': query}),
+        )
+        .timeout(_timeout);
 
     if (res.statusCode != 200) {
       throw FirestoreException(res.statusCode, _extractErr(res.body));

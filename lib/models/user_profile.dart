@@ -43,6 +43,7 @@ class UserProfile {
   final int hundreds;
   final int wickets;
   final int highestScore;
+  final Map<String, int> earnedBadges;
   final DateTime lastUsernameChangedAt;
   final DateTime createdAt;
   final DateTime updatedAt;
@@ -63,6 +64,7 @@ class UserProfile {
     this.hundreds = 0,
     this.wickets = 0,
     this.highestScore = 0,
+    this.earnedBadges = const {},
     required this.lastUsernameChangedAt,
     required this.createdAt,
     required this.updatedAt,
@@ -97,6 +99,7 @@ class UserProfile {
     int? hundreds,
     int? wickets,
     int? highestScore,
+    Map<String, int>? earnedBadges,
     DateTime? lastUsernameChangedAt,
     DateTime? updatedAt,
   }) {
@@ -116,6 +119,7 @@ class UserProfile {
       hundreds: hundreds ?? this.hundreds,
       wickets: wickets ?? this.wickets,
       highestScore: highestScore ?? this.highestScore,
+      earnedBadges: earnedBadges ?? this.earnedBadges,
       lastUsernameChangedAt: lastUsernameChangedAt ?? this.lastUsernameChangedAt,
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
@@ -138,6 +142,7 @@ class UserProfile {
         'hundreds': hundreds,
         'wickets': wickets,
         'highestScore': highestScore,
+        'earnedBadges': earnedBadges,
         'lastUsernameChangedAt': lastUsernameChangedAt.toUtc(),
         'createdAt': createdAt.toUtc(),
         'updatedAt': updatedAt.toUtc(),
@@ -157,6 +162,15 @@ class UserProfile {
       return 0;
     }
 
+    final rawBadges = map['earnedBadges'];
+    final badges = <String, int>{};
+    if (rawBadges is Map) {
+      rawBadges.forEach((k, v) {
+        final cnt = parseInt(v);
+        if (cnt > 0) badges[k.toString()] = cnt;
+      });
+    }
+
     return UserProfile(
       uid: (map['uid'] ?? '').toString(),
       displayName: (map['displayName'] ?? 'Cricket Player').toString(),
@@ -173,6 +187,7 @@ class UserProfile {
       hundreds: parseInt(map['hundreds']),
       wickets: parseInt(map['wickets']),
       highestScore: parseInt(map['highestScore']),
+      earnedBadges: badges,
       lastUsernameChangedAt: parseDt(map['lastUsernameChangedAt']),
       createdAt: parseDt(map['createdAt']),
       updatedAt: parseDt(map['updatedAt']),
@@ -186,11 +201,16 @@ class UserPrivateSettings {
   final bool isVisuallyImpaired;
   final double textScaleFactor;
   final bool audioFeedbackEnabled;
+  final bool vibrationEnabled;
+  final bool sfxEnabled;
+  final double sfxVolume; // 0.0 - 1.0
+  final bool audienceEnabled;
+  final double audienceVolume; // 0.0 - 1.0
   final bool commentaryEnabled;
   final String commentaryLanguage; // 'ta','en','hi','te','kn','ml'
   final List<String> selectedCommentators; // up to 3 commentator IDs
   final double commentaryVolume; // 0.0 - 1.0
-  final double commentarySpeed; // 0.25 - 1.5
+  final double commentarySpeed; // 0.25 - 1.25
   final String aiCommentaryEndpoint; // Optional custom AI TTS/LLM endpoint
   final bool notificationsEnabled;
   final List<String> blockedUserIds;
@@ -202,11 +222,16 @@ class UserPrivateSettings {
     this.isVisuallyImpaired = false,
     this.textScaleFactor = 1.0,
     this.audioFeedbackEnabled = true,
+    this.vibrationEnabled = true,
+    this.sfxEnabled = true,
+    this.sfxVolume = 0.85,
+    this.audienceEnabled = true,
+    this.audienceVolume = 0.45,
     this.commentaryEnabled = true,
     this.commentaryLanguage = 'ta',
     this.selectedCommentators = const ['ta_badri', 'ta_fathima', 'ta_krishnan'],
     this.commentaryVolume = 0.9,
-    this.commentarySpeed = 0.52,
+    this.commentarySpeed = 0.50,
     this.aiCommentaryEndpoint = '',
     this.notificationsEnabled = true,
     this.blockedUserIds = const [],
@@ -217,6 +242,11 @@ class UserPrivateSettings {
     bool? isVisuallyImpaired,
     double? textScaleFactor,
     bool? audioFeedbackEnabled,
+    bool? vibrationEnabled,
+    bool? sfxEnabled,
+    double? sfxVolume,
+    bool? audienceEnabled,
+    double? audienceVolume,
     bool? commentaryEnabled,
     String? commentaryLanguage,
     List<String>? selectedCommentators,
@@ -233,6 +263,11 @@ class UserPrivateSettings {
       isVisuallyImpaired: isVisuallyImpaired ?? this.isVisuallyImpaired,
       textScaleFactor: textScaleFactor ?? this.textScaleFactor,
       audioFeedbackEnabled: audioFeedbackEnabled ?? this.audioFeedbackEnabled,
+      vibrationEnabled: vibrationEnabled ?? this.vibrationEnabled,
+      sfxEnabled: sfxEnabled ?? this.sfxEnabled,
+      sfxVolume: sfxVolume ?? this.sfxVolume,
+      audienceEnabled: audienceEnabled ?? this.audienceEnabled,
+      audienceVolume: audienceVolume ?? this.audienceVolume,
       commentaryEnabled: commentaryEnabled ?? this.commentaryEnabled,
       commentaryLanguage: commentaryLanguage ?? this.commentaryLanguage,
       selectedCommentators: selectedCommentators ?? this.selectedCommentators,
@@ -251,6 +286,11 @@ class UserPrivateSettings {
         'isVisuallyImpaired': isVisuallyImpaired,
         'textScaleFactor': textScaleFactor,
         'audioFeedbackEnabled': audioFeedbackEnabled,
+        'vibrationEnabled': vibrationEnabled,
+        'sfxEnabled': sfxEnabled,
+        'sfxVolume': sfxVolume,
+        'audienceEnabled': audienceEnabled,
+        'audienceVolume': audienceVolume,
         'commentaryEnabled': commentaryEnabled,
         'commentaryLanguage': commentaryLanguage,
         'selectedCommentators': selectedCommentators.take(3).toList(),
@@ -288,13 +328,18 @@ class UserPrivateSettings {
       isVisuallyImpaired: map['isVisuallyImpaired'] == true,
       textScaleFactor: parseDouble(map['textScaleFactor'], 1.0).clamp(0.8, 1.8),
       audioFeedbackEnabled: map['audioFeedbackEnabled'] != false,
+      vibrationEnabled: map['vibrationEnabled'] != false,
+      sfxEnabled: map['sfxEnabled'] != false,
+      sfxVolume: parseDouble(map['sfxVolume'], 0.85).clamp(0.0, 1.0),
+      audienceEnabled: map['audienceEnabled'] != false,
+      audienceVolume: parseDouble(map['audienceVolume'], 0.45).clamp(0.0, 1.0),
       commentaryEnabled: map['commentaryEnabled'] != false,
       commentaryLanguage: lang,
       selectedCommentators: comms.isEmpty
           ? const ['ta_badri', 'ta_fathima', 'ta_krishnan']
           : comms.take(3).toList(),
       commentaryVolume: parseDouble(map['commentaryVolume'], 0.9).clamp(0.0, 1.0),
-      commentarySpeed: parseDouble(map['commentarySpeed'], 0.52).clamp(0.25, 1.5),
+      commentarySpeed: parseDouble(map['commentarySpeed'], 0.50).clamp(0.25, 1.25),
       aiCommentaryEndpoint: (map['aiCommentaryEndpoint'] ?? '').toString(),
       notificationsEnabled: map['notificationsEnabled'] != false,
       blockedUserIds: parseList(map['blockedUserIds']).take(100).toList(),

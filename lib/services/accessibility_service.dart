@@ -1,23 +1,37 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_tts/flutter_tts.dart';
 
 class AccessibilityService {
-  final FlutterTts _tts = FlutterTts();
   bool isVisuallyImpaired = false;
   bool audioFeedbackEnabled = true;
+  bool vibrationEnabled = true;
+  Future<void> Function(String text)? _sharedSpeak;
+  bool Function()? _isCommentarySpeaking;
 
   void configure({
     required bool visuallyImpaired,
     required bool audioFeedback,
+    bool vibration = true,
+    Future<void> Function(String text)? sharedSpeak,
+    bool Function()? isCommentarySpeaking,
   }) {
     isVisuallyImpaired = visuallyImpaired;
     audioFeedbackEnabled = audioFeedback;
+    vibrationEnabled = vibration;
+    if (sharedSpeak != null) _sharedSpeak = sharedSpeak;
+    if (isCommentarySpeaking != null) _isCommentarySpeaking = isCommentarySpeaking;
   }
 
-  /// Announces game events for TalkBack screen readers and optional spoken cue.
-  Future<void> announce(BuildContext? context, String message, {bool forceSpeak = false}) async {
+  /// Announces events for TalkBack screen readers.
+  /// Shares the single TTS engine with CommentaryService and respects active
+  /// commentary so spoken commentary is never cut off mid-sentence.
+  Future<void> announce(
+    BuildContext? context,
+    String message, {
+    bool forceSpeak = false,
+    bool allowDuringCommentary = false,
+  }) async {
     if (context != null) {
       try {
         final view = View.maybeOf(context);
@@ -31,24 +45,26 @@ class AccessibilityService {
       } catch (_) {}
     }
 
-    if ((isVisuallyImpaired && audioFeedbackEnabled) || forceSpeak) {
+    final busyWithCommentary = _isCommentarySpeaking?.call() == true;
+    if (((isVisuallyImpaired && audioFeedbackEnabled) || forceSpeak) &&
+        (allowDuringCommentary || !busyWithCommentary)) {
       try {
-        await _tts.setLanguage('en-IN');
-        await _tts.setSpeechRate(0.5);
-        await _tts.speak(message);
+        if (_sharedSpeak != null) {
+          await _sharedSpeak!(message);
+        }
       } catch (_) {}
     }
   }
 
   void hapticTap() {
-    if (audioFeedbackEnabled) HapticFeedback.selectionClick();
+    if (vibrationEnabled) HapticFeedback.selectionClick();
   }
 
   void hapticBoundary() {
-    if (audioFeedbackEnabled) HapticFeedback.mediumImpact();
+    if (vibrationEnabled) HapticFeedback.mediumImpact();
   }
 
   void hapticWicket() {
-    if (audioFeedbackEnabled) HapticFeedback.heavyImpact();
+    if (vibrationEnabled) HapticFeedback.heavyImpact();
   }
 }

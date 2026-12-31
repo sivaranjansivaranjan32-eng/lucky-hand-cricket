@@ -155,6 +155,16 @@ class CommentaryCatalog {
               'பிரமாதமான ஓட்டம்! மூன்று ரன்கள் சேர்த்து $score-க்கு வந்திருக்காங்க!',
               'மூணு ரன்! பவுலருக்கு பெரிய பிரஷர் கொடுக்குறாங்க $batsman!',
             ];
+          case CommentaryEventType.dotBall:
+            return [
+              'டாட் பால்! $batsman பாதுகாப்பா டிஃபென்ஸ் ஆடிட்டாங்க. ஸ்கோர் $score.',
+              'நல்ல பந்துவீச்சு! ரன் எதுவும் இல்லை, ஸ்கோர் இப்போ $score.',
+            ];
+          case CommentaryEventType.fiveRuns:
+            return [
+              'வாவ்! பவுலர் 6, பேட்ஸ்மேன் 0! அதிரடி போனஸ் ஐந்து ரன்கள்! $batsman ஸ்கோர் $score!',
+              'சூப்பர் சர்ப்ரைஸ்! அஞ்சு ரன் கிடைச்சிருக்கு! மைதானமே குலுங்குது!',
+            ];
           case CommentaryEventType.four:
             return [
               'அடேங்கப்பா! செம ஷாட்! நேரா பவுண்டரி! நான்கு ரன்கள்! ஸ்கோர் $score!',
@@ -201,6 +211,16 @@ class CommentaryCatalog {
         }
       case CommentaryLanguage.english:
         switch (event) {
+          case CommentaryEventType.dotBall:
+            return [
+              'Dot ball! Solid defense from $batsman. Score stays at $score.',
+              'Tight delivery — defended safely, zero runs added. Total $score.',
+            ];
+          case CommentaryEventType.fiveRuns:
+            return [
+              'FIVE RUNS! Bowler threw 6 and $batsman played 0 — sensational 5 bonus runs! Score surges to $score!',
+              'What a twist! Five huge runs added off the 0 versus 6 clash!',
+            ];
           case CommentaryEventType.matchStart:
             return [
               'It is showtime here at Lucky Hand Cricket! Both players are locked in for the opening delivery.',
@@ -268,6 +288,15 @@ class CommentaryCatalog {
         }
       case CommentaryLanguage.hindi:
         switch (event) {
+          case CommentaryEventType.dotBall:
+            return [
+              'डॉट बॉल! $batsman ने समझदारी से बचाव किया। स्कोर $score पर।',
+              'अच्छी गेंद! कोई रन नहीं, कुल स्कोर $score।',
+            ];
+          case CommentaryEventType.fiveRuns:
+            return [
+              'पांच रन! गेंदबाज ने 6 चुना और $batsman ने 0 — धमाकेदार 5 बोनस रन! स्कोर $score!',
+            ];
           case CommentaryEventType.matchStart:
             return ['मुकाबला शुरू हो चुका है! लकी हैंड क्रिकेट के मैदान में जबरदस्त माहौल है!'];
           case CommentaryEventType.oneRun:
@@ -312,6 +341,14 @@ class CommentaryCatalog {
         }
       case CommentaryLanguage.telugu:
         switch (event) {
+          case CommentaryEventType.dotBall:
+            return [
+              'డాట్ బాల్! $batsman జాగ్రత్తగా డిఫెన్స్ ఆడారు. స్కోరు $score.',
+            ];
+          case CommentaryEventType.fiveRuns:
+            return [
+              'ఐదు పరుగులు! బౌలర్ 6, బ్యాట్స్‌మన్ 0 — అద్భుతమైన 5 బోనస్ పరుగులు! స్కోరు $score!',
+            ];
           case CommentaryEventType.matchStart:
             return ['మ్యాచ్ మొదలైంది! లక్కీ హ్యాండ్ క్రికెట్ మైదానంలో ఉత్కంఠ నెలకొంది!'];
           case CommentaryEventType.oneRun:
@@ -344,6 +381,14 @@ class CommentaryCatalog {
         }
       case CommentaryLanguage.kannada:
         switch (event) {
+          case CommentaryEventType.dotBall:
+            return [
+              'ಡಾಟ್ ಬಾಲ್! $batsman ಜಾಣತನದಿಂದ ರಕ್ಷಿಸಿಕೊಂಡಿದ್ದಾರೆ. ಸ್ಕೋರ್ $score.',
+            ];
+          case CommentaryEventType.fiveRuns:
+            return [
+              'ಐದು ರನ್! ಬೌಲರ್ 6, ಬ್ಯಾಟರ್ 0 — ಭರ್ಜರಿ 5 ಬೋನಸ್ ರನ್! ಸ್ಕೋರ್ $score!',
+            ];
           case CommentaryEventType.matchStart:
             return ['ಪಂದ್ಯ ಆರಂಭವಾಗಿದೆ! ಲಕ್ಕಿ ಹ್ಯಾಂಡ್ ಕ್ರಿಕೆಟ್ ಮೈದಾನದಲ್ಲಿ ಭಾರೀ ಉತ್ಸಾಹ!'];
           case CommentaryEventType.oneRun:
@@ -376,6 +421,14 @@ class CommentaryCatalog {
         }
       case CommentaryLanguage.malayalam:
         switch (event) {
+          case CommentaryEventType.dotBall:
+            return [
+              'ഡോട്ട് ബോൾ! $batsman സുരക്ഷിതമായി പ്രതിരോധിച്ചു. സ്കോർ $score.',
+            ];
+          case CommentaryEventType.fiveRuns:
+            return [
+              'അഞ്ച് റൺസ്! ബൗളർ 6, ബാറ്റ്സ്മാൻ 0 — തകർപ്പൻ 5 ബോണസ് റൺസ്! സ്കോർ $score!',
+            ];
           case CommentaryEventType.matchStart:
             return ['മത്സരം ആരംഭിക്കുകയാണ്! ലക്കി ഹാൻഡ് ക്രിക്കറ്റ് വേദിയിൽ ആവേശം നിറഞ്ഞിരിക്കുന്നു!'];
           case CommentaryEventType.oneRun:

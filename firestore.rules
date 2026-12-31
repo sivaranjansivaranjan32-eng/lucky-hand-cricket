@@ -73,7 +73,7 @@ service cloud.firestore {
           'uid', 'displayName', 'avatarId', 'role', 'isOnline',
           'matchesPlayed', 'matchesWon', 'matchesLost', 'runsScored',
           'fours', 'sixes', 'fifties', 'hundreds', 'wickets',
-          'highestScore', 'lastUsernameChangedAt', 'createdAt', 'updatedAt'
+          'highestScore', 'earnedBadges', 'lastUsernameChangedAt', 'createdAt', 'updatedAt'
         ])
         && d.uid is string && d.uid.size() > 0 && d.uid.size() <= 128
         && d.displayName is string && d.displayName.size() >= 2 && d.displayName.size() <= 40
@@ -91,6 +91,7 @@ service cloud.firestore {
         && isNonNegInt(d.hundreds)
         && isNonNegInt(d.wickets)
         && isNonNegInt(d.highestScore)
+        && (!('earnedBadges' in d) || (d.earnedBadges is map && d.earnedBadges.size() <= 12))
         && d.lastUsernameChangedAt is timestamp
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -98,22 +99,28 @@ service cloud.firestore {
 
     function isValidUserPrivate(d) {
       return hasRequiredFields([
-          'uid', 'email', 'isVisuallyImpaired', 'commentaryEnabled',
+          'uid', 'isVisuallyImpaired', 'commentaryEnabled',
           'commentaryLanguage', 'selectedCommentators', 'notificationsEnabled',
           'updatedAt'
         ])
         && hasOnlyAllowedFields([
           'uid', 'email', 'isVisuallyImpaired', 'textScaleFactor',
-          'audioFeedbackEnabled', 'commentaryEnabled', 'commentaryLanguage',
+          'audioFeedbackEnabled', 'vibrationEnabled', 'sfxEnabled', 'sfxVolume',
+          'audienceEnabled', 'audienceVolume', 'commentaryEnabled', 'commentaryLanguage',
           'selectedCommentators', 'commentaryVolume', 'commentarySpeed',
           'aiCommentaryEndpoint', 'notificationsEnabled', 'blockedUserIds',
           'updatedAt'
         ])
         && d.uid is string && d.uid.size() <= 128
-        && isValidEmail(d.email)
+        && (!('email' in d) || isValidEmail(d.email))
         && d.isVisuallyImpaired is bool
         && (!('textScaleFactor' in d) || (d.textScaleFactor is number && d.textScaleFactor >= 0.8 && d.textScaleFactor <= 1.8))
         && (!('audioFeedbackEnabled' in d) || d.audioFeedbackEnabled is bool)
+        && (!('vibrationEnabled' in d) || d.vibrationEnabled is bool)
+        && (!('sfxEnabled' in d) || d.sfxEnabled is bool)
+        && (!('sfxVolume' in d) || (d.sfxVolume is number && d.sfxVolume >= 0 && d.sfxVolume <= 1))
+        && (!('audienceEnabled' in d) || d.audienceEnabled is bool)
+        && (!('audienceVolume' in d) || (d.audienceVolume is number && d.audienceVolume >= 0 && d.audienceVolume <= 1))
         && d.commentaryEnabled is bool
         && d.commentaryLanguage is string && d.commentaryLanguage in ['ta', 'en', 'hi', 'te', 'kn', 'ml']
         && d.selectedCommentators is list && d.selectedCommentators.size() >= 1 && d.selectedCommentators.size() <= 3
@@ -174,26 +181,37 @@ service cloud.firestore {
         ])
         && hasOnlyAllowedFields([
           'matchId', 'mode', 'status', 'inviteCode', 'isPublic', 'hostUid', 'hostName',
-          'guestUid', 'guestName', 'totalOvers', 'totalWickets',
+          'hostAvatarId', 'guestUid', 'guestName', 'guestAvatarId',
+          'totalOvers', 'totalWickets', 'playersPerTeam',
           'tossWinnerUid', 'tossChoice', 'currentBattingUid', 'currentInnings',
           'innings1Runs', 'innings1Wickets', 'innings1Balls',
           'innings2Runs', 'innings2Wickets', 'innings2Balls',
           'targetRuns', 'hostMove', 'guestMove', 'roundNumber',
           'lastBallEvent', 'winnerUid', 'winnerName', 'participantIds',
-          'teamAId', 'teamBId', 'tournamentId', 'statsRecordedByUids',
-          'createdAt', 'updatedAt'
+          'joinedPlayers', 'selectedTeamAUids', 'selectedTeamBUids',
+          'captainAUid', 'captainBUid', 'squadConfirmedA', 'squadConfirmedB',
+          'teamAId', 'teamBId', 'teamAName', 'teamBName',
+          'tournamentId', 'statsRecordedByUids',
+          'hostRuns', 'hostBalls', 'hostFours', 'hostSixes', 'hostWickets',
+          'hostBallsBowled', 'hostRunsConceded',
+          'guestRuns', 'guestBalls', 'guestFours', 'guestSixes', 'guestWickets',
+          'guestBallsBowled', 'guestRunsConceded',
+          'fallOfWickets', 'createdAt', 'updatedAt'
         ])
         && d.matchId is string && d.matchId.size() <= 128
         && d.mode in ['one_v_one', 'team_v_team', 'bcc_tournament']
-        && d.status in ['waiting', 'toss', 'innings1', 'innings2', 'completed', 'abandoned']
+        && d.status in ['waiting', 'ready', 'toss', 'innings1', 'innings2', 'completed', 'abandoned']
         && (!('inviteCode' in d) || (d.inviteCode is string && d.inviteCode.matches("^[A-Z0-9]{8,12}$")))
         && d.isPublic is bool
         && d.hostUid is string && d.hostUid.size() <= 128
         && d.hostName is string && d.hostName.size() <= 40
+        && (!('hostAvatarId' in d) || (d.hostAvatarId is string && d.hostAvatarId.size() <= 40))
         && d.guestUid is string && d.guestUid.size() <= 128
         && (!('guestName' in d) || (d.guestName is string && d.guestName.size() <= 40))
+        && (!('guestAvatarId' in d) || (d.guestAvatarId is string && d.guestAvatarId.size() <= 40))
         && d.totalOvers is int && d.totalOvers >= 1 && d.totalOvers <= 50
         && d.totalWickets is int && d.totalWickets >= 1 && d.totalWickets <= 10
+        && (!('playersPerTeam' in d) || (d.playersPerTeam is int && d.playersPerTeam >= 1 && d.playersPerTeam <= 11))
         && d.currentInnings in [1, 2]
         && isNonNegInt(d.innings1Runs) && d.innings1Runs <= d.totalOvers * 36
         && isNonNegInt(d.innings1Wickets) && d.innings1Wickets <= d.totalWickets
@@ -202,20 +220,44 @@ service cloud.firestore {
         && isNonNegInt(d.innings2Wickets) && d.innings2Wickets <= d.totalWickets
         && isNonNegInt(d.innings2Balls) && d.innings2Balls <= d.totalOvers * 6
         && isNonNegInt(d.targetRuns) && d.targetRuns <= d.totalOvers * 36 + 1
-        && d.hostMove is int && d.hostMove >= 0 && d.hostMove <= 6
-        && d.guestMove is int && d.guestMove >= 0 && d.guestMove <= 6
+        && d.hostMove is int && d.hostMove in [-1, 0, 1, 2, 3, 4, 6]
+        && d.guestMove is int && d.guestMove in [-1, 0, 1, 2, 3, 4, 6]
         && isNonNegInt(d.roundNumber) && d.roundNumber <= d.totalOvers * 12 + 2
-        && (!('lastBallEvent' in d) || (d.lastBallEvent is string && d.lastBallEvent.size() <= 200))
+        && (!('lastBallEvent' in d) || (d.lastBallEvent is string && d.lastBallEvent.size() <= 240))
         && (!('winnerUid' in d) || (d.winnerUid is string && d.winnerUid.size() <= 128))
         && (!('winnerName' in d) || (d.winnerName is string && d.winnerName.size() <= 40))
         && (!('tossWinnerUid' in d) || (d.tossWinnerUid is string && d.tossWinnerUid.size() <= 128))
         && (!('tossChoice' in d) || (d.tossChoice is string && d.tossChoice in ['', 'bat', 'bowl']))
         && (!('currentBattingUid' in d) || (d.currentBattingUid is string && d.currentBattingUid.size() <= 128))
-        && d.participantIds is list && d.participantIds.size() >= 1 && d.participantIds.size() <= 22
+        && d.participantIds is list && d.participantIds.size() >= 1 && d.participantIds.size() <= 26
+        && (!('joinedPlayers' in d) || (d.joinedPlayers is list && d.joinedPlayers.size() <= 26))
+        && (!('selectedTeamAUids' in d) || (d.selectedTeamAUids is list && d.selectedTeamAUids.size() <= 11))
+        && (!('selectedTeamBUids' in d) || (d.selectedTeamBUids is list && d.selectedTeamBUids.size() <= 11))
+        && (!('captainAUid' in d) || (d.captainAUid is string && d.captainAUid.size() <= 128))
+        && (!('captainBUid' in d) || (d.captainBUid is string && d.captainBUid.size() <= 128))
+        && (!('squadConfirmedA' in d) || d.squadConfirmedA is bool)
+        && (!('squadConfirmedB' in d) || d.squadConfirmedB is bool)
         && (!('teamAId' in d) || (d.teamAId is string && d.teamAId.size() <= 128))
         && (!('teamBId' in d) || (d.teamBId is string && d.teamBId.size() <= 128))
+        && (!('teamAName' in d) || (d.teamAName is string && d.teamAName.size() <= 60))
+        && (!('teamBName' in d) || (d.teamBName is string && d.teamBName.size() <= 60))
         && (!('tournamentId' in d) || (d.tournamentId is string && d.tournamentId.size() <= 128))
-        && (!('statsRecordedByUids' in d) || (d.statsRecordedByUids is list && d.statsRecordedByUids.size() <= 22))
+        && (!('statsRecordedByUids' in d) || (d.statsRecordedByUids is list && d.statsRecordedByUids.size() <= 26))
+        && (!('hostRuns' in d) || isNonNegInt(d.hostRuns))
+        && (!('hostBalls' in d) || isNonNegInt(d.hostBalls))
+        && (!('hostFours' in d) || isNonNegInt(d.hostFours))
+        && (!('hostSixes' in d) || isNonNegInt(d.hostSixes))
+        && (!('hostWickets' in d) || isNonNegInt(d.hostWickets))
+        && (!('hostBallsBowled' in d) || isNonNegInt(d.hostBallsBowled))
+        && (!('hostRunsConceded' in d) || isNonNegInt(d.hostRunsConceded))
+        && (!('guestRuns' in d) || isNonNegInt(d.guestRuns))
+        && (!('guestBalls' in d) || isNonNegInt(d.guestBalls))
+        && (!('guestFours' in d) || isNonNegInt(d.guestFours))
+        && (!('guestSixes' in d) || isNonNegInt(d.guestSixes))
+        && (!('guestWickets' in d) || isNonNegInt(d.guestWickets))
+        && (!('guestBallsBowled' in d) || isNonNegInt(d.guestBallsBowled))
+        && (!('guestRunsConceded' in d) || isNonNegInt(d.guestRunsConceded))
+        && (!('fallOfWickets' in d) || (d.fallOfWickets is list && d.fallOfWickets.size() <= 20))
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
     }
@@ -236,17 +278,23 @@ service cloud.firestore {
           && getAfter(/databases/$(database)/documents/match_join_claims/$(m.get('inviteCode', '') + '_' + request.auth.uid)).data.createdAt == request.time);
     }
 
+    function isExactBatterOutcome(oldR, newR, batterMove, bowlerMove) {
+      return (bowlerMove == 6 && batterMove == 0 && newR == oldR + 5)
+        || (!(bowlerMove == 6 && batterMove == 0) && newR == oldR + batterMove);
+    }
+
     function isExactDeliveryOutcome(oldR, oldW, newR, newW, hostMove, guestMove, hostBatting) {
       return (hostMove == guestMove && newW == oldW + 1 && newR == oldR)
         || (hostMove != guestMove
             && newW == oldW
-            && ((hostBatting && newR == oldR + hostMove)
-                || (!hostBatting && newR == oldR + guestMove)));
+            && ((hostBatting && isExactBatterOutcome(oldR, newR, hostMove, guestMove))
+                || (!hostBatting && isExactBatterOutcome(oldR, newR, guestMove, hostMove))));
     }
 
     function isForwardMatchStatus(oldS, newS) {
       return newS == oldS
-        || (oldS == 'waiting' && newS in ['toss', 'abandoned'])
+        || (oldS == 'waiting' && newS in ['ready', 'toss', 'abandoned'])
+        || (oldS == 'ready' && newS in ['waiting', 'toss', 'abandoned'])
         || (oldS == 'toss' && newS in ['innings1', 'abandoned'])
         || (oldS == 'innings1' && newS in ['innings2', 'abandoned'])
         || (oldS == 'innings2' && newS in ['completed', 'abandoned']);
@@ -422,6 +470,7 @@ service cloud.firestore {
         && request.resource.data.hundreds == 0
         && request.resource.data.wickets == 0
         && request.resource.data.highestScore == 0
+        && (!('earnedBadges' in request.resource.data) || request.resource.data.earnedBadges.size() == 0)
         && request.resource.data.lastUsernameChangedAt == request.time
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
@@ -441,8 +490,7 @@ service cloud.firestore {
       allow create: if isOwner(uid)
         && request.resource.data.uid == uid
         && isValidUserPrivate(request.resource.data)
-        && request.auth.token.email_verified == true
-        && request.resource.data.email == request.auth.token.email
+        && (!('email' in request.resource.data) || ('email' in request.auth.token && request.auth.token.email_verified == true && request.resource.data.email == request.auth.token.email))
         && request.resource.data.updatedAt == request.time;
       allow update: if isOwner(uid)
         && isValidUserPrivate(request.resource.data)
@@ -482,9 +530,29 @@ service cloud.firestore {
         && request.resource.data.innings2Wickets == 0
         && request.resource.data.innings2Balls == 0
         && request.resource.data.targetRuns == 0
-        && request.resource.data.hostMove == 0
-        && request.resource.data.guestMove == 0
+        && request.resource.data.hostMove == -1
+        && request.resource.data.guestMove == -1
         && request.resource.data.roundNumber == 0
+        && (!('joinedPlayers' in request.resource.data) || request.resource.data.joinedPlayers.size() == 1)
+        && (!('selectedTeamAUids' in request.resource.data) || request.resource.data.selectedTeamAUids.size() == 0)
+        && (!('selectedTeamBUids' in request.resource.data) || request.resource.data.selectedTeamBUids.size() == 0)
+        && request.resource.data.get('squadConfirmedA', false) == false
+        && request.resource.data.get('squadConfirmedB', false) == false
+        && request.resource.data.get('hostRuns', 0) == 0
+        && request.resource.data.get('hostBalls', 0) == 0
+        && request.resource.data.get('hostFours', 0) == 0
+        && request.resource.data.get('hostSixes', 0) == 0
+        && request.resource.data.get('hostWickets', 0) == 0
+        && request.resource.data.get('hostBallsBowled', 0) == 0
+        && request.resource.data.get('hostRunsConceded', 0) == 0
+        && request.resource.data.get('guestRuns', 0) == 0
+        && request.resource.data.get('guestBalls', 0) == 0
+        && request.resource.data.get('guestFours', 0) == 0
+        && request.resource.data.get('guestSixes', 0) == 0
+        && request.resource.data.get('guestWickets', 0) == 0
+        && request.resource.data.get('guestBallsBowled', 0) == 0
+        && request.resource.data.get('guestRunsConceded', 0) == 0
+        && (!('fallOfWickets' in request.resource.data) || request.resource.data.fallOfWickets.size() == 0)
         && request.resource.data.get('currentBattingUid', '') == ''
         && request.resource.data.get('lastBallEvent', '') == ''
         && request.resource.data.get('winnerUid', '') == ''
@@ -523,7 +591,7 @@ service cloud.firestore {
           ||
           // Active-match transitions
           (!(resource.data.status in ['completed', 'abandoned']) && (
-            // Guest joining an empty waiting seat (public OR authorized private team/tournament)
+            // 1v1 Guest joining an empty waiting seat -> 'ready' (host receives update & starts match)
             (resource.data.status == 'waiting'
               && resource.data.guestUid == ''
               && (resource.data.get('isPublic', false) == true
@@ -531,57 +599,109 @@ service cloud.firestore {
               && request.resource.data.guestUid == request.auth.uid
               && 'guestName' in request.resource.data
               && matchesProfileName(request.resource.data.guestName)
-              && request.resource.data.status == 'toss'
+              && request.resource.data.status == 'ready'
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                'guestUid', 'guestName', 'participantIds', 'status', 'tossWinnerUid', 'updatedAt'
+                'guestUid', 'guestName', 'guestAvatarId', 'participantIds', 'joinedPlayers',
+                'captainBUid', 'status', 'lastBallEvent', 'updatedAt'
               ])
-              && ((resource.data.createdAt.toMillis() % 2 == 0 && request.resource.data.tossWinnerUid == resource.data.hostUid)
-                  || (resource.data.createdAt.toMillis() % 2 != 0 && request.resource.data.tossWinnerUid == request.auth.uid))
               && !(request.auth.uid in resource.data.participantIds)
               && request.resource.data.participantIds.size() == resource.data.participantIds.size() + 1
               && request.resource.data.participantIds.size() == request.resource.data.participantIds.toSet().size()
+              && request.resource.data.get('captainBUid', request.auth.uid) == request.auth.uid
+              && (!('joinedPlayers' in request.resource.data) || request.resource.data.joinedPlayers.size() == resource.data.get('joinedPlayers', []).size() + 1)
               && request.resource.data.participantIds.toSet() == resource.data.participantIds.toSet().union([request.auth.uid].toSet()))
             ||
-            // Toss winner choosing bat or bowl (currentBattingUid strictly matches tossChoice)
-            (resource.data.status == 'toss'
-              && request.auth.uid == resource.data.tossWinnerUid
-              && request.resource.data.status == 'innings1'
+            // Team match player joining eligible pool (NOT auto-selected into squad!)
+            (resource.data.status == 'waiting'
+              && resource.data.mode == 'team_v_team'
+              && resource.data.get('isPublic', false) == true
+              && request.resource.data.status == 'waiting'
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                'tossChoice', 'currentBattingUid', 'status', 'lastBallEvent', 'updatedAt'
+                'participantIds', 'joinedPlayers', 'lastBallEvent', 'updatedAt'
               ])
+              && !(request.auth.uid in resource.data.participantIds)
+              && request.resource.data.participantIds.size() == resource.data.participantIds.size() + 1
+              && request.resource.data.participantIds.size() == request.resource.data.participantIds.toSet().size()
+              && (!('joinedPlayers' in request.resource.data) || request.resource.data.joinedPlayers.size() == resource.data.get('joinedPlayers', []).size() + 1)
+              && request.resource.data.participantIds.toSet() == resource.data.participantIds.toSet().union([request.auth.uid].toSet()))
+            ||
+            // Authorized host/captain manually selecting & confirming team squad
+            (request.auth.uid == resource.data.hostUid
+              && resource.data.status in ['waiting', 'ready']
+              && request.resource.data.status in ['waiting', 'ready']
+              && resource.data.mode == 'team_v_team'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'selectedTeamAUids', 'selectedTeamBUids', 'joinedPlayers',
+                'captainAUid', 'captainBUid', 'guestUid', 'squadConfirmedA', 'squadConfirmedB',
+                'teamBName', 'status', 'lastBallEvent', 'updatedAt'
+              ])
+              && request.resource.data.get('selectedTeamAUids', []).size() <= resource.data.get('playersPerTeam', 11)
+              && request.resource.data.get('selectedTeamBUids', []).size() <= resource.data.get('playersPerTeam', 11)
+              && request.resource.data.participantIds.toSet().hasAll(request.resource.data.get('selectedTeamAUids', []))
+              && request.resource.data.participantIds.toSet().hasAll(request.resource.data.get('selectedTeamBUids', []))
+              && request.resource.data.get('selectedTeamAUids', []).toSet().intersection(request.resource.data.get('selectedTeamBUids', []).toSet()).size() == 0
+              && (request.resource.data.status != 'ready' || request.resource.data.get('squadConfirmedA', false) == true))
+            ||
+            // Host starting a ready match -> 'toss'
+            (request.auth.uid == resource.data.hostUid
+              && resource.data.status == 'ready'
+              && request.resource.data.status == 'toss'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'status', 'tossWinnerUid', 'hostMove', 'guestMove', 'lastBallEvent', 'updatedAt'
+              ])
+              && ((resource.data.createdAt.toMillis() % 2 == 0 && request.resource.data.tossWinnerUid == resource.data.hostUid)
+                  || (resource.data.createdAt.toMillis() % 2 != 0 && request.resource.data.tossWinnerUid == resource.data.guestUid)
+                  || (resource.data.guestUid == '' && request.resource.data.tossWinnerUid == resource.data.hostUid))
+              && request.resource.data.hostMove == -1
+              && request.resource.data.guestMove == -1)
+            ||
+            // Toss winner choosing bat or bowl (moves strictly remain -1)
+            (resource.data.status == 'toss'
+              && request.auth.uid == resource.data.get('tossWinnerUid', '')
+              && request.resource.data.status == 'innings1'
+              && request.resource.data.hostMove == -1
+              && request.resource.data.guestMove == -1
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'tossChoice', 'currentBattingUid', 'status', 'hostMove', 'guestMove', 'lastBallEvent', 'updatedAt'
+              ])
+              && request.resource.data.currentBattingUid in [resource.data.hostUid, resource.data.guestUid]
               && ((request.resource.data.tossChoice == 'bat' && request.resource.data.currentBattingUid == request.auth.uid)
                   || (request.resource.data.tossChoice == 'bowl'
-                      && request.resource.data.currentBattingUid != request.auth.uid
-                      && request.resource.data.currentBattingUid in resource.data.participantIds)))
+                      && request.resource.data.currentBattingUid != request.auth.uid)))
             ||
-            // Host submitting only their own move
+            // Host submitting only their own move (locked once submitted: -1 -> 0/1/2/3/4/6)
             (request.auth.uid == resource.data.hostUid
               && resource.data.status in ['innings1', 'innings2']
-              && resource.data.hostMove == 0
-              && request.resource.data.hostMove >= 1
+              && resource.data.hostMove == -1
+              && request.resource.data.hostMove in [0, 1, 2, 3, 4, 6]
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hostMove', 'updatedAt']))
             ||
-            // Guest submitting only their own move
+            // Guest submitting only their own move (locked once submitted: -1 -> 0/1/2/3/4/6)
             (request.auth.uid == resource.data.guestUid
               && resource.data.status in ['innings1', 'innings2']
-              && resource.data.guestMove == 0
-              && request.resource.data.guestMove >= 1
+              && resource.data.guestMove == -1
+              && request.resource.data.guestMove in [0, 1, 2, 3, 4, 6]
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['guestMove', 'updatedAt']))
             ||
-            // Exact Hand Cricket delivery resolution bound to hostMove vs guestMove
+            // Exact delivery resolution bound to hostMove vs guestMove (supports bowler 6 vs batter 0 = 5 runs)
             ((request.auth.uid in resource.data.participantIds)
               && resource.data.status in ['innings1', 'innings2']
-              && resource.data.hostMove > 0
-              && resource.data.guestMove > 0
+              && resource.data.hostMove in [0, 1, 2, 3, 4, 6]
+              && resource.data.guestMove in [0, 1, 2, 3, 4, 6]
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                 'hostMove', 'guestMove', 'roundNumber',
                 'innings1Runs', 'innings1Wickets', 'innings1Balls',
                 'innings2Runs', 'innings2Wickets', 'innings2Balls',
                 'targetRuns', 'currentInnings', 'currentBattingUid',
-                'status', 'winnerUid', 'winnerName', 'lastBallEvent', 'updatedAt'
+                'status', 'winnerUid', 'winnerName', 'lastBallEvent',
+                'hostRuns', 'hostBalls', 'hostFours', 'hostSixes', 'hostWickets',
+                'hostBallsBowled', 'hostRunsConceded',
+                'guestRuns', 'guestBalls', 'guestFours', 'guestSixes', 'guestWickets',
+                'guestBallsBowled', 'guestRunsConceded',
+                'fallOfWickets', 'updatedAt'
               ])
-              && request.resource.data.hostMove == 0
-              && request.resource.data.guestMove == 0
+              && request.resource.data.hostMove == -1
+              && request.resource.data.guestMove == -1
               && request.resource.data.roundNumber == resource.data.roundNumber + 1
               && ((resource.data.currentInnings == 1
                     && request.resource.data.innings2Runs == 0
@@ -644,7 +764,7 @@ service cloud.firestore {
                                 && request.resource.data.get('winnerUid', '') == ''
                                 && request.resource.data.get('winnerName', '') in ['', 'Tie'])))))))
             ||
-            // Participant forfeiting / abandoning (must award win to opponent when guest is present)
+            // Participant forfeiting / abandoning
             ((request.auth.uid in resource.data.participantIds)
               && request.resource.data.status == 'abandoned'
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'winnerUid', 'lastBallEvent', 'updatedAt'])

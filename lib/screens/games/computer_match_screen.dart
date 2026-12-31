@@ -6,6 +6,7 @@ import '../../services/app_state.dart';
 import '../../services/commentary_service.dart';
 import '../../services/hand_cricket_engine.dart';
 import '../../services/match_awards.dart';
+import '../../widgets/coin_toss_widget.dart';
 import '../../widgets/common_widgets.dart';
 import '../../widgets/hand_cricket_pad.dart';
 import '../../widgets/live_commentator_sheet.dart';
@@ -13,84 +14,152 @@ import 'match_scorecard_screen.dart';
 
 class ComputerMatchScreen extends StatefulWidget {
   final AppState appState;
-  const ComputerMatchScreen({super.key, required this.appState});
+  final String? matchTitle;
+  final String? playerTeamLabel;
+  final String? opponentLabel;
+  final int defaultOvers;
+  final int defaultWickets;
+  final ComputerDifficulty defaultDifficulty;
+  final bool autoStart;
+  final String? tournamentName;
+  final void Function(HandCricketEngine engine)? onMatchCompleted;
+
+  const ComputerMatchScreen({
+    super.key,
+    required this.appState,
+    this.matchTitle,
+    this.playerTeamLabel,
+    this.opponentLabel,
+    this.defaultOvers = 2,
+    this.defaultWickets = 3,
+    this.defaultDifficulty = ComputerDifficulty.medium,
+    this.autoStart = false,
+    this.tournamentName,
+    this.onMatchCompleted,
+  });
 
   @override
   State<ComputerMatchScreen> createState() => _ComputerMatchScreenState();
 }
 
 class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
-  ComputerDifficulty _difficulty = ComputerDifficulty.medium;
-  int _overs = 2;
-  int _wickets = 3;
+  late ComputerDifficulty _difficulty;
+  late int _overs;
+  late int _wickets;
   HandCricketEngine? _engine;
   BallDeliveryResult? _lastBall;
-  bool _calledOdd = true;
+  CoinSide? _tossCalled;
+  CoinSide? _tossLanded;
+  bool? _tossWon;
+  bool _tossBannerShown = false;
   bool _statsSaved = false;
+  bool _callbackFired = false;
   String _latestSpeaker = '';
   String _latestCommentary = '';
+  String _latestSourceBadge = '';
   late String _matchId;
+
+  @override
+  void initState() {
+    super.initState();
+    _difficulty = widget.defaultDifficulty;
+    _overs = widget.defaultOvers;
+    _wickets = widget.defaultWickets;
+    if (widget.autoStart) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _startSetup();
+      });
+    }
+  }
 
   @override
   void dispose() {
     widget.appState.commentary.stop();
+    widget.appState.media.stopStadiumCrowd();
     super.dispose();
   }
 
   void _startSetup() {
     _matchId = 'comp_${DateTime.now().millisecondsSinceEpoch}';
     _statsSaved = false;
+    _callbackFired = false;
     _lastBall = null;
+    _tossCalled = null;
+    _tossLanded = null;
+    _tossWon = null;
+    _tossBannerShown = false;
     _latestCommentary = '';
+    _latestSourceBadge = '';
     setState(() {
       _engine = HandCricketEngine(
         totalOvers: _overs,
         totalWickets: _wickets,
         difficulty: _difficulty,
-        playerName: widget.appState.profile?.displayName ?? 'Player',
-        opponentName: 'Computer (${_difficulty.label})',
+        playerName: widget.playerTeamLabel ?? widget.appState.profile?.displayName ?? 'Player',
+        opponentName: widget.opponentLabel ?? 'Computer (${_difficulty.label})',
       );
     });
     widget.appState.media.playMatchStart();
     widget.appState.accessibility.announce(
       context,
-      'Match against Computer started. Choose Odd or Even and pick a toss number.',
+      'Match started. Choose Heads or Tails for the coin toss.',
     );
   }
 
-  void _doToss(int number) {
+  Future<void> _onCoinCall(CoinSide called) async {
     final eng = _engine!;
-    final outcome = eng.performToss(playerCalledOdd: _calledOdd, playerNumber: number);
-    setState(() {});
-    widget.appState.media.vibrate('tap');
-    final msg = outcome == TossOutcome.playerWon
-        ? 'You won the toss! Choose to bat or bowl first.'
-        : 'Computer won the toss. ${eng.isPlayerBatting ? "You are batting first." : "You are bowling first."}';
-    widget.appState.accessibility.announce(context, msg);
-    if (outcome != TossOutcome.playerWon) {
+    final outcome = eng.performCoinToss(called);
+    setState(() {
+      _tossCalled = called;
+      _tossLanded = outcome.actualSide;
+      _tossWon = outcome.playerWon;
+      _tossBannerShown = !outcome.playerWon;
+    });
+    await widget.appState.media.vibrate('tap');
+
+    final msg = outcome.playerWon
+        ? 'Coin landed on ${outcome.actualSide.label}! You won the toss! Choose Bat or Bowl first.'
+        : 'Coin landed on ${outcome.actualSide.label}! You lost the toss! ${eng.isPlayerBatting ? "You are batting first." : "You are bowling first."}';
+    if (mounted) {
+      widget.appState.accessibility.announce(context, msg);
+    }
+    if (!outcome.playerWon) {
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      if (!mounted) return;
+      setState(() => _tossBannerShown = false);
+      await widget.appState.media.startStadiumCrowd();
       _announceMatchStart();
     }
   }
 
-  void _chooseRole(bool bat) {
+  Future<void> _chooseRole(bool bat) async {
     _engine!.chooseBatOrBowl(playerBats: bat);
     setState(() {});
-    widget.appState.media.playMatchStart();
+    await widget.appState.media.playMatchStart();
+    await widget.appState.media.startStadiumCrowd();
     _announceMatchStart();
   }
 
   Future<void> _announceMatchStart() async {
     final eng = _engine!;
-    final line = await widget.appState.commentary.announceEvent(
+    final ctx = MatchCommentaryContext(
+      eventKey: '${_matchId}_start',
       event: CommentaryEventType.matchStart,
       batsman: eng.isPlayerBatting ? eng.playerName : eng.opponentName,
+      bowler: eng.isPlayerBatting ? eng.opponentName : eng.playerName,
       score: 0,
       wickets: 0,
+      totalWickets: eng.totalWickets,
+      oversFormatted: '0.0',
+      totalOvers: eng.totalOvers,
+      innings: 1,
     );
+    final line = await widget.appState.commentary.announceContext(ctx);
     if (mounted) {
       setState(() {
         _latestSpeaker = line.commentator.name;
         _latestCommentary = line.text;
+        _latestSourceBadge = line.sourceBadge;
       });
     }
   }
@@ -101,28 +170,38 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
     final res = eng.playBall(number);
     setState(() => _lastBall = res);
 
-    // Synchronized cricket sound effects + haptic/vibration feedback
+    final eventKey =
+        '${_matchId}_${res.matchEnded ? 2 : (res.inningsEnded ? 1 : eng.currentInnings)}_${res.inningsEnded ? eng.innings1Balls : eng.currentBalls}';
+
+    // Context-aware bat-and-ball SFX + non-verbal escalating stadium audience crowd
     if (res.matchEnded) {
+      await widget.appState.media.stopStadiumCrowd();
       await widget.appState.media.playMatchWin();
       await widget.appState.media.vibrate('boundary');
-    } else if (res.isWicket) {
-      await widget.appState.media.playWicket();
-      await widget.appState.media.vibrate('wicket');
-    } else if (res.runsScored == 6 || res.isSpecialFive) {
-      await widget.appState.media.playBoundarySix();
-      await widget.appState.media.vibrate('boundary');
-    } else if (res.runsScored == 4) {
-      await widget.appState.media.playBoundaryFour();
-      await widget.appState.media.vibrate('boundary');
-    } else if (res.runsScored == 0) {
-      await widget.appState.media.playDotDefense();
-      await widget.appState.media.vibrate('hit');
     } else {
-      await widget.appState.media.playBatHit();
-      await widget.appState.media.vibrate(wasPlayerBatting ? 'bowl' : 'hit');
+      await widget.appState.media.playDeliverySequence(
+        eventKey: eventKey,
+        batterPick: res.batterPick,
+        bowlerPick: res.bowlerPick,
+        runs: res.runsScored,
+        isWicket: res.isWicket,
+        isSpecialFive: res.isSpecialFive,
+        consecutiveBoundaries: eng.lastDeliveryConsecutiveBoundaries,
+        isPressure: eng.isPressureSituation,
+        wicketSeed: eng.wicketCounter,
+      );
+      if (res.isWicket) {
+        await widget.appState.media.vibrate('wicket');
+      } else if (res.runsScored >= 4 || res.isSpecialFive) {
+        await widget.appState.media.vibrate('boundary');
+      } else if (res.runsScored == 0) {
+        await widget.appState.media.vibrate('hit');
+      } else {
+        await widget.appState.media.vibrate(wasPlayerBatting ? 'bowl' : 'hit');
+      }
     }
 
-    // Real multilingual commentary on EVERY ball in Computer Practice mode!
+    // Situation-aware Gemini AI commentary (with clearly-labelled Fallback TTS if key unset)
     final evt = CommentaryService.eventForDelivery(
       isWicket: res.isWicket,
       runs: res.runsScored,
@@ -133,27 +212,21 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
       matchEnded: res.matchEnded,
       result: eng.result,
     );
-    final winnerName = eng.result == 'won'
-        ? eng.playerName
-        : (eng.result == 'lost' ? eng.opponentName : '');
-    final line = await widget.appState.commentary.announceEvent(
+    final ctx = eng.buildCommentaryContext(
+      matchId: _matchId,
+      delivery: res,
       event: evt,
-      batsman: wasPlayerBatting ? eng.playerName : eng.opponentName,
-      score: res.matchEnded
-          ? (eng.result == 'won' ? eng.playerRuns : eng.opponentRuns)
-          : (res.inningsEnded ? eng.innings1Runs : eng.currentRuns),
-      wickets: eng.currentWickets,
-      target: eng.targetRuns,
-      winner: winnerName,
+      wasPlayerBatting: wasPlayerBatting,
     );
+    final line = await widget.appState.commentary.announceContext(ctx);
     if (mounted) {
       setState(() {
         _latestSpeaker = line.commentator.name;
         _latestCommentary = line.text;
+        _latestSourceBadge = line.sourceBadge;
       });
     }
 
-    // TalkBack live-region announcement (will NOT cut off active commentary)
     if (mounted) {
       widget.appState.accessibility.announce(
         context,
@@ -167,7 +240,7 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
       _statsSaved = true;
       await widget.appState.recordCompletedMatch(
         matchId: _matchId,
-        mode: GameMode.computer,
+        mode: widget.tournamentName != null ? GameMode.bccTournament : GameMode.computer,
         opponentName: eng.opponentName,
         result: eng.result,
         runsScored: eng.playerRuns,
@@ -177,12 +250,17 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
         ballsFaced: eng.playerBallsFaced,
         opponentScore: eng.opponentRuns,
         oversPlayed: HandCricketEngine.formatOvers(eng.currentBalls),
+        tournamentName: widget.tournamentName ?? '',
       );
       final sc = _buildScorecard(eng);
       final myUid = widget.appState.session?.uid ?? '';
       final myBadges = sc.badgesByUid[myUid] ?? const [];
       if (myBadges.isNotEmpty) {
         await widget.appState.awardBadges(myBadges);
+      }
+      if (!_callbackFired && widget.onMatchCompleted != null) {
+        _callbackFired = true;
+        widget.onMatchCompleted!(eng);
       }
     }
   }
@@ -224,7 +302,7 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
     final badges = MatchAwardsEngine.computeBadges(players);
     return MatchScorecard(
       matchId: _matchId,
-      modeLabel: 'Play with Computer (${_difficulty.label})',
+      modeLabel: widget.matchTitle ?? 'One vs One — Computer (${_difficulty.label})',
       title: '${eng.playerName} vs ${eng.opponentName}',
       teamAName: eng.playerName,
       teamBName: eng.opponentName,
@@ -258,6 +336,9 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
             setState(() {
               _latestSpeaker = 'Commentary Update';
               _latestCommentary = announcement;
+              _latestSourceBadge = widget.appState.commentary.hasGeminiKey
+                  ? 'GEMINI AI'
+                  : 'Fallback TTS';
             });
           }
         },
@@ -270,7 +351,7 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
     final eng = _engine;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Play with Computer'),
+        title: Text(widget.matchTitle ?? 'One vs One — Computer'),
         actions: [
           IconButton(
             tooltip: 'Change Commentary Voice',
@@ -282,13 +363,36 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
       body: SafeArea(
         child: eng == null
             ? _buildConfigView()
-            : switch (eng.phase) {
-                InningsPhase.toss => _buildTossView(eng),
-                InningsPhase.tossChoice => _buildTossChoiceView(eng),
-                InningsPhase.completed => _buildResultView(eng),
-                _ => _buildGameplayView(eng),
-              },
+            : (_tossBannerShown
+                ? _buildLostTossNotice(eng)
+                : switch (eng.phase) {
+                    InningsPhase.toss => _buildTossView(eng),
+                    InningsPhase.tossChoice => _buildTossChoiceView(eng),
+                    InningsPhase.completed => _buildResultView(eng),
+                    _ => _buildGameplayView(eng),
+                  }),
       ),
+    );
+  }
+
+  Widget _buildLostTossNotice(HandCricketEngine eng) {
+    return ListView(
+      padding: const EdgeInsets.all(20),
+      children: [
+        CoinTossWidget(
+          onCall: (_) {},
+          resultSide: _tossLanded,
+          calledSide: _tossCalled,
+          didWin: false,
+        ),
+        const SizedBox(height: 16),
+        InfoBanner(
+          message:
+              '${eng.opponentName} won the toss and chose to ${eng.isPlayerBatting ? "bowl" : "bat"} first!',
+          icon: Icons.sports_cricket,
+          color: AppColors.trophyGold,
+        ),
+      ],
     );
   }
 
@@ -302,12 +406,12 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
               Icon(Icons.smart_toy, size: 46, color: AppColors.trophyGold),
               SizedBox(height: 8),
               Text(
-                'Practice vs AI Computer',
+                'One vs One vs Computer AI',
                 style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900),
               ),
               SizedBox(height: 4),
               Text(
-                'Numbers 0, 1, 2, 3, 4, 6 • Bowler 6 vs Batter 0 = 5 runs • Live Commentary, Sound & Vibration!',
+                'Numbers 0, 1, 2, 3, 4, 6 • Bowler 6 vs Batter 0 = 5 runs • Heads & Tails Toss • Realistic Stadium Crowd & Bat SFX!',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.white70),
               ),
@@ -367,7 +471,7 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
         ElevatedButton.icon(
           onPressed: _startSetup,
           icon: const Icon(Icons.play_arrow),
-          label: const Text('Start Practice Match'),
+          label: const Text('Start Match'),
         ),
       ],
     );
@@ -377,96 +481,61 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        StadiumHeaderCard(
-          child: Column(
-            children: [
-              const Text('🪙', style: TextStyle(fontSize: 44)),
-              const SizedBox(height: 8),
-              const Text(
-                'Toss Time!',
-                style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900),
-              ),
-              const SizedBox(height: 6),
-              const Text(
-                'Call Odd or Even, then pick your toss number (0, 1, 2, 3, 4, 6).',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white70),
-              ),
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(
-                    child: ChoiceChip(
-                      selected: _calledOdd,
-                      label: const Center(child: Text('ODD')),
-                      onSelected: (_) => setState(() => _calledOdd = true),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: ChoiceChip(
-                      selected: !_calledOdd,
-                      label: const Center(child: Text('EVEN')),
-                      onSelected: (_) => setState(() => _calledOdd = false),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 20),
-        HandCricketPad(
-          isBatting: true,
-          enabled: true,
-          showRuleHint: false,
-          onPick: _doToss,
+        CoinTossWidget(
+          subtitle: 'Call HEADS or TAILS against ${eng.opponentName}. Fair random toss!',
+          onFlipStart: () async {
+            await widget.appState.media.playCoinFlip();
+            await widget.appState.media.vibrate('toss');
+          },
+          onCall: _onCoinCall,
+          resultSide: _tossLanded,
+          calledSide: _tossCalled,
+          didWin: _tossWon,
         ),
       ],
     );
   }
 
   Widget _buildTossChoiceView(HandCricketEngine eng) {
-    return Padding(
+    return ListView(
       padding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const StadiumHeaderCard(
-            child: Column(
-              children: [
-                Text('🎉', style: TextStyle(fontSize: 48)),
-                SizedBox(height: 10),
-                Text(
-                  'You Won the Toss!',
-                  style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900),
-                ),
-                SizedBox(height: 6),
-                Text('What would you like to do first?', style: TextStyle(color: Colors.white70)),
-              ],
-            ),
-          ),
-          const SizedBox(height: 24),
-          ElevatedButton.icon(
-            onPressed: () => _chooseRole(true),
-            icon: const Icon(Icons.sports_cricket),
-            label: const Text('Bat First'),
-          ),
-          const SizedBox(height: 14),
-          OutlinedButton.icon(
-            onPressed: () => _chooseRole(false),
-            icon: const Icon(Icons.sports_baseball),
-            label: const Text('Bowl First'),
-          ),
-        ],
-      ),
+      children: [
+        CoinTossWidget(
+          onCall: (_) {},
+          resultSide: _tossLanded,
+          calledSide: _tossCalled,
+          didWin: true,
+        ),
+        const SizedBox(height: 22),
+        const Text(
+          'What would you like to do first?',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 14),
+        ElevatedButton.icon(
+          onPressed: () => _chooseRole(true),
+          icon: const Icon(Icons.sports_cricket),
+          label: const Text('Bat First'),
+        ),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: () => _chooseRole(false),
+          icon: const Icon(Icons.sports_baseball),
+          label: const Text('Bowl First'),
+        ),
+      ],
     );
   }
 
   Widget _buildGameplayView(HandCricketEngine eng) {
     final battingLabel = eng.isPlayerBatting ? 'YOU ARE BATTING' : 'YOU ARE BOWLING';
     final oversStr = HandCricketEngine.formatOvers(eng.currentBalls);
-    final need = eng.currentInnings == 2 ? (eng.targetRuns - eng.currentRuns).clamp(0, 9999) : 0;
+    final need = eng.runsNeeded;
+    final rem = eng.ballsRemaining;
+    final rrr = (eng.currentInnings == 2 && rem > 0 && need > 0)
+        ? ((need / rem) * 6.0).toStringAsFixed(1)
+        : '';
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -503,8 +572,33 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
               if (eng.currentInnings == 2) ...[
                 const SizedBox(height: 4),
                 Text(
-                  'Target: ${eng.targetRuns}  •  Need $need from ${eng.totalBalls - eng.currentBalls} balls',
+                  'Target: ${eng.targetRuns}  •  Need $need off $rem balls${rrr.isNotEmpty ? " (RRR $rrr)" : ""}',
                   style: const TextStyle(color: AppColors.trophyGold, fontWeight: FontWeight.w700),
+                ),
+              ],
+              if (eng.recentOutcomes.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  children: eng.recentOutcomes.map((o) {
+                    final col = o == 'W'
+                        ? AppColors.wicketRed
+                        : (o == '6' || o == '4' || o == '5*'
+                            ? AppColors.trophyGold
+                            : AppColors.brightTurf);
+                    return Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: col.withValues(alpha: 0.25),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: col.withValues(alpha: 0.8)),
+                      ),
+                      child: Text(
+                        o,
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w900, color: col),
+                      ),
+                    );
+                  }).toList(),
                 ),
               ],
             ],
@@ -527,16 +621,49 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
             color: AppColors.darkSurface,
             child: Padding(
               padding: const EdgeInsets.all(12),
-              child: Row(
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Icon(Icons.mic, color: AppColors.trophyGold, size: 20),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '$_latestSpeaker: $_latestCommentary',
-                      style: const TextStyle(fontSize: 13, height: 1.35),
-                    ),
+                  Row(
+                    children: [
+                      const Icon(Icons.mic, color: AppColors.trophyGold, size: 18),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          _latestSpeaker,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w900,
+                            color: AppColors.trophyGold,
+                          ),
+                        ),
+                      ),
+                      if (_latestSourceBadge.isNotEmpty)
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: _latestSourceBadge.startsWith('GEMINI')
+                                ? AppColors.brightTurf.withValues(alpha: 0.25)
+                                : Colors.white12,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            _latestSourceBadge,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              color: _latestSourceBadge.startsWith('GEMINI')
+                                  ? AppColors.brightTurf
+                                  : Colors.white70,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    _latestCommentary,
+                    style: const TextStyle(fontSize: 13.5, height: 1.35),
                   ),
                 ],
               ),
@@ -610,7 +737,7 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
           childAspectRatio: 1.5,
           children: [
             StatTile(label: 'Your Runs', value: '${eng.playerRuns}', icon: Icons.scoreboard),
-            StatTile(label: 'Computer Runs', value: '${eng.opponentRuns}', icon: Icons.smart_toy),
+            StatTile(label: eng.opponentName, value: '${eng.opponentRuns}', icon: Icons.smart_toy),
             StatTile(label: 'Fours / Sixes', value: '${eng.playerFours} / ${eng.playerSixes}', icon: Icons.looks_6),
             StatTile(label: 'Wickets Taken', value: '${eng.playerWicketsTaken}', icon: Icons.bolt),
           ],
@@ -629,16 +756,18 @@ class _ComputerMatchScreenState extends State<ComputerMatchScreen> {
           icon: const Icon(Icons.assignment),
           label: const Text('View Full Scorecard & Download/Share'),
         ),
-        const SizedBox(height: 10),
-        OutlinedButton.icon(
-          onPressed: () => setState(() => _engine = null),
-          icon: const Icon(Icons.replay),
-          label: const Text('Play Again'),
-        ),
+        if (widget.onMatchCompleted == null) ...[
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () => setState(() => _engine = null),
+            icon: const Icon(Icons.replay),
+            label: const Text('Play Again'),
+          ),
+        ],
         const SizedBox(height: 10),
         TextButton(
           onPressed: () => Navigator.pop(context),
-          child: const Text('Back to Dashboard'),
+          child: Text(widget.onMatchCompleted != null ? 'Return to Standings' : 'Back'),
         ),
       ],
     );

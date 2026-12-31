@@ -7,6 +7,7 @@ import '../../models/match_models.dart';
 import '../../services/app_state.dart';
 import '../../services/hand_cricket_engine.dart';
 import '../../services/match_awards.dart';
+import '../../widgets/coin_toss_widget.dart';
 import '../../widgets/common_widgets.dart';
 import '../../widgets/hand_cricket_pad.dart';
 import '../../widgets/live_commentator_sheet.dart';
@@ -36,10 +37,15 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
   String _prevStatus = '';
   String _latestCommentary = '';
   String _latestSpeaker = '';
+  String _latestSourceBadge = '';
   int _lastSeenRound = -1;
   int _lastPlayedAudioRound = -1;
   int _mySubmittedMove = -1;
   int _lastOppMoveNotified = -1;
+  int _consecutiveBoundaries = 0;
+  int _consecutiveWickets = 0;
+  int _wicketCounter = 0;
+  final List<String> _recentOutcomes = [];
 
   String get _myUid => widget.appState.session?.uid ?? '';
 
@@ -128,31 +134,94 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
   }
 
   Future<void> _triggerAudioAndCommentary(OnlineMatch m) async {
-    final evtStr = m.lastBallEvent.toUpperCase();
+    final raw = m.lastBallEvent;
+    final evtStr = raw.toUpperCase();
     final bool isWicket = evtStr.contains('OUT!');
     final bool isSix = evtStr.contains('SIX!');
     final bool isFive = evtStr.contains('FIVE!');
     final bool isFour = evtStr.contains('FOUR!');
     final bool isDot = evtStr.contains('DOT BALL!');
 
+    int runsOnBall = 0;
+    if (isFive) {
+      runsOnBall = 5;
+    } else if (isSix) {
+      runsOnBall = 6;
+    } else if (isFour) {
+      runsOnBall = 4;
+    } else if (evtStr.contains('3 RUN')) {
+      runsOnBall = 3;
+    } else if (evtStr.contains('2 RUN')) {
+      runsOnBall = 2;
+    } else if (evtStr.contains('1 RUN')) {
+      runsOnBall = 1;
+    }
+
+    // Parse exact batter/bowler picks from HandCricketRules.describeBall text
+    int batterPick = runsOnBall;
+    int bowlerPick = isWicket ? batterPick : 2;
+    final bothMatch = RegExp(r'Both picked (\d)').firstMatch(raw);
+    final bowlerMatch = RegExp(r'bowler picked (\d)', caseSensitive: false).firstMatch(raw);
+    if (bothMatch != null) {
+      final v = int.tryParse(bothMatch.group(1)!) ?? 0;
+      batterPick = v;
+      bowlerPick = v;
+    } else if (isFive) {
+      batterPick = 0;
+      bowlerPick = 6;
+    } else if (bowlerMatch != null) {
+      bowlerPick = int.tryParse(bowlerMatch.group(1)!) ?? 2;
+      batterPick = isDot ? 0 : runsOnBall;
+    }
+
+    if (isWicket) {
+      _consecutiveWickets++;
+      _consecutiveBoundaries = 0;
+      _wicketCounter++;
+      _recentOutcomes.add('W');
+    } else {
+      _consecutiveWickets = 0;
+      if (runsOnBall == 4 || runsOnBall == 6 || isFive) {
+        _consecutiveBoundaries++;
+      } else {
+        _consecutiveBoundaries = 0;
+      }
+      _recentOutcomes.add(isFive ? '5*' : '$runsOnBall');
+    }
+    if (_recentOutcomes.length > 6) _recentOutcomes.removeAt(0);
+
+    final ballsRem = (m.totalBalls - m.currentBalls).clamp(0, m.totalBalls);
+    final runsNeeded = m.currentInnings == 2 ? (m.targetRuns - m.currentRuns).clamp(0, 9999) : 0;
+    final isPressure = m.currentInnings == 2 &&
+        (ballsRem <= 6 ||
+            (ballsRem > 0 && (runsNeeded / ballsRem) * 6.0 >= 14.0) ||
+            (m.totalWickets - m.currentWickets) <= 1);
+
+    final eventKey = '${m.matchId}_r${m.roundNumber}';
+
     if (m.status == 'completed') {
+      await widget.appState.media.stopStadiumCrowd();
       await widget.appState.media.playMatchWin();
       await widget.appState.media.vibrate('boundary');
-    } else if (isWicket) {
-      await widget.appState.media.playWicket(onlineCrowd: true);
-      await widget.appState.media.vibrate('wicket');
-    } else if (isSix || isFive) {
-      await widget.appState.media.playBoundarySix(onlineCrowd: true);
-      await widget.appState.media.vibrate('boundary');
-    } else if (isFour) {
-      await widget.appState.media.playBoundaryFour(onlineCrowd: true);
-      await widget.appState.media.vibrate('boundary');
-    } else if (isDot) {
-      await widget.appState.media.playDotDefense();
-      await widget.appState.media.vibrate('hit');
     } else {
-      await widget.appState.media.playBatHit();
-      await widget.appState.media.vibrate('hit');
+      await widget.appState.media.playDeliverySequence(
+        eventKey: eventKey,
+        batterPick: batterPick,
+        bowlerPick: bowlerPick,
+        runs: runsOnBall,
+        isWicket: isWicket,
+        isSpecialFive: isFive,
+        consecutiveBoundaries: _consecutiveBoundaries,
+        isPressure: isPressure,
+        wicketSeed: _wicketCounter,
+      );
+      if (isWicket) {
+        await widget.appState.media.vibrate('wicket');
+      } else if (isSix || isFive || isFour) {
+        await widget.appState.media.vibrate('boundary');
+      } else {
+        await widget.appState.media.vibrate('hit');
+      }
     }
 
     CommentaryEventType evt = CommentaryEventType.oneRun;
@@ -172,25 +241,44 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
       evt = CommentaryEventType.four;
     } else if (isDot) {
       evt = CommentaryEventType.dotBall;
-    } else if (evtStr.contains('3 RUN')) {
+    } else if (runsOnBall == 3) {
       evt = CommentaryEventType.threeRuns;
-    } else if (evtStr.contains('2 RUN')) {
+    } else if (runsOnBall == 2) {
       evt = CommentaryEventType.twoRuns;
     }
 
     final batsman = m.currentBattingUid == m.hostUid ? m.hostName : m.guestName;
-    final line = await widget.appState.commentary.announceEvent(
+    final bowler = m.currentBattingUid == m.hostUid ? m.guestName : m.hostName;
+    final ctx = MatchCommentaryContext(
+      eventKey: eventKey,
       event: evt,
-      batsman: batsman,
+      batsman: batsman.isEmpty ? 'Batter' : batsman,
+      bowler: bowler.isEmpty ? 'Bowler' : bowler,
       score: m.currentRuns,
       wickets: m.currentWickets,
+      totalWickets: m.totalWickets,
+      oversFormatted: m.formatOvers(m.currentBalls),
+      totalOvers: m.totalOvers,
+      innings: m.currentInnings,
       target: m.targetRuns,
+      runsNeeded: runsNeeded,
+      ballsRemaining: ballsRem,
+      runsOnBall: runsOnBall,
+      batterPick: batterPick,
+      bowlerPick: bowlerPick,
+      isWicket: isWicket,
+      isSpecialFive: isFive,
+      consecutiveBoundaries: _consecutiveBoundaries,
+      consecutiveWickets: _consecutiveWickets,
+      recentOutcomes: List<String>.from(_recentOutcomes),
       winner: m.winnerName,
     );
+    final line = await widget.appState.commentary.announceContext(ctx);
     if (mounted) {
       setState(() {
         _latestSpeaker = line.commentator.name;
         _latestCommentary = line.text;
+        _latestSourceBadge = line.sourceBadge;
       });
       widget.appState.accessibility.announce(context, m.lastBallEvent);
     }
@@ -729,32 +817,34 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
                   color: AppColors.trophyGold,
                 ),
             ] else if (m.status == 'toss') ...[
-              StadiumHeaderCard(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  children: [
-                    const Text('🪙', style: TextStyle(fontSize: 44)),
-                    const SizedBox(height: 8),
-                    Text(
-                      m.tossWinnerUid == _myUid
-                          ? 'You Won the Toss!'
-                          : '$oppName won the toss — waiting for their choice...',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
-                    ),
-                  ],
-                ),
-              ),
+              Builder(builder: (_) {
+                final won = m.tossWinnerUid == _myUid;
+                final coinSide = (m.createdAt.toUtc().millisecondsSinceEpoch % 2 == 0)
+                    ? CoinSide.heads
+                    : CoinSide.tails;
+                final calledSide = won ? coinSide : (coinSide == CoinSide.heads ? CoinSide.tails : CoinSide.heads);
+                return CoinTossWidget(
+                  subtitle: won
+                      ? 'You won the toss!'
+                      : '$oppName won the toss — waiting for their choice...',
+                  onCall: (_) {},
+                  resultSide: coinSide,
+                  calledSide: calledSide,
+                  didWin: won,
+                );
+              }),
               if (m.tossWinnerUid == _myUid) ...[
                 const SizedBox(height: 20),
-                ElevatedButton(
+                ElevatedButton.icon(
                   onPressed: () => _chooseToss('bat'),
-                  child: const Text('Bat First'),
+                  icon: const Icon(Icons.sports_cricket),
+                  label: const Text('Bat First'),
                 ),
                 const SizedBox(height: 12),
-                OutlinedButton(
+                OutlinedButton.icon(
                   onPressed: () => _chooseToss('bowl'),
-                  child: const Text('Bowl First'),
+                  icon: const Icon(Icons.sports_baseball),
+                  label: const Text('Bowl First'),
                 ),
               ],
             ] else if (m.status == 'abandoned') ...[
@@ -875,16 +965,49 @@ class _OnlineMatchScreenState extends State<OnlineMatchScreen> {
                   color: AppColors.darkSurface,
                   child: Padding(
                     padding: const EdgeInsets.all(12),
-                    child: Row(
+                    child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Icon(Icons.mic, color: AppColors.trophyGold, size: 20),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            '$_latestSpeaker: $_latestCommentary',
-                            style: const TextStyle(fontSize: 13, height: 1.35),
-                          ),
+                        Row(
+                          children: [
+                            const Icon(Icons.mic, color: AppColors.trophyGold, size: 18),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                _latestSpeaker,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w900,
+                                  color: AppColors.trophyGold,
+                                ),
+                              ),
+                            ),
+                            if (_latestSourceBadge.isNotEmpty)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: _latestSourceBadge.startsWith('GEMINI')
+                                      ? AppColors.brightTurf.withValues(alpha: 0.25)
+                                      : Colors.white12,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  _latestSourceBadge,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                    color: _latestSourceBadge.startsWith('GEMINI')
+                                        ? AppColors.brightTurf
+                                        : Colors.white70,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          _latestCommentary,
+                          style: const TextStyle(fontSize: 13.5, height: 1.35),
                         ),
                       ],
                     ),

@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import '../../config/app_theme.dart';
 import '../../services/app_state.dart';
 import '../../widgets/common_widgets.dart';
-import '../games/computer_match_screen.dart';
+import '../games/computer_arena_screen.dart';
 import '../games/one_v_one_lobby_screen.dart';
 import '../games/team_v_team_screen.dart';
 import '../more/more_tab.dart';
@@ -241,13 +241,13 @@ class _MainDashboardState extends State<MainDashboard> {
         const SizedBox(height: 12),
         _ModeCard(
           title: 'Play with Computer',
-          subtitle: 'Practice mode • Easy, Medium & Hard AI • Toss, overs & wickets',
+          subtitle: '1v1 AI • BCCI Series • BCCI Tournament • Squad Management',
           icon: Icons.smart_toy,
           badge: 'OFFLINE / AI',
           accentColor: AppColors.brightTurf,
           onTap: () => Navigator.push(
             context,
-            MaterialPageRoute(builder: (_) => ComputerMatchScreen(appState: state)),
+            MaterialPageRoute(builder: (_) => ComputerArenaScreen(appState: state)),
           ),
         ),
         const SizedBox(height: 12),

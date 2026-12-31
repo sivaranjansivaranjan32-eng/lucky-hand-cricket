@@ -1,5 +1,12 @@
 import 'dart:math';
+import '../models/commentary_models.dart';
 import '../models/match_models.dart';
+
+enum CoinSide { heads, tails }
+
+extension CoinSideX on CoinSide {
+  String get label => this == CoinSide.heads ? 'HEADS' : 'TAILS';
+}
 
 enum TossOutcome { playerWon, computerWon }
 enum InningsPhase { setup, toss, tossChoice, innings1, innings2, completed }
@@ -169,6 +176,13 @@ class HandCricketEngine {
   String result = ''; // 'won' | 'lost' | 'tied'
   String resultSummary = '';
 
+  CoinSide? coinCalled;
+  CoinSide? coinResult;
+  int consecutiveBoundaries = 0;
+  int consecutiveWickets = 0;
+  int wicketCounter = 0;
+  final List<String> recentOutcomes = [];
+
   final List<int> _playerHistory = [];
   final List<String> ballLog = [];
   final List<FallOfWicket> fallOfWickets = [];
@@ -186,12 +200,42 @@ class HandCricketEngine {
   int get currentRuns => currentInnings == 1 ? innings1Runs : innings2Runs;
   int get currentWickets => currentInnings == 1 ? innings1Wickets : innings2Wickets;
   int get currentBalls => currentInnings == 1 ? innings1Balls : innings2Balls;
+  int get ballsRemaining => (totalBalls - currentBalls).clamp(0, totalBalls);
+  int get runsNeeded =>
+      currentInnings == 2 ? (targetRuns - innings2Runs).clamp(0, 9999) : 0;
+  bool get isPressureSituation =>
+      currentInnings == 2 &&
+      (ballsRemaining <= 6 ||
+          (ballsRemaining > 0 && (runsNeeded / ballsRemaining) * 6.0 >= 14.0) ||
+          (totalWickets - currentWickets) <= 1);
 
   static String formatOvers(int balls) => '${balls ~/ 6}.${balls % 6}';
 
   int _randomSelectable() =>
       HandCricketRules.selectableNumbers[_rng.nextInt(HandCricketRules.selectableNumbers.length)];
 
+  /// Traditional fair random Heads & Tails coin flip.
+  /// Never manipulated to favor either side.
+  ({CoinSide actualSide, bool playerWon}) performCoinToss(CoinSide calledSide) {
+    coinCalled = calledSide;
+    final actual = _rng.nextBool() ? CoinSide.heads : CoinSide.tails;
+    coinResult = actual;
+    final won = calledSide == actual;
+    tossOutcome = won ? TossOutcome.playerWon : TossOutcome.computerWon;
+    if (won) {
+      phase = InningsPhase.tossChoice;
+    } else {
+      final compBats = difficulty == ComputerDifficulty.hard
+          ? _rng.nextDouble() < 0.4
+          : _rng.nextBool();
+      playerBatsFirst = !compBats;
+      isPlayerBatting = playerBatsFirst;
+      phase = InningsPhase.innings1;
+    }
+    return (actualSide: actual, playerWon: won);
+  }
+
+  /// Legacy Odd/Even toss retained for backward compatibility.
   TossOutcome performToss({required bool playerCalledOdd, required int playerNumber}) {
     final compNum = _randomSelectable();
     final sum = playerNumber + compNum;
@@ -328,6 +372,10 @@ class HandCricketEngine {
     }
 
     if (isWicket) {
+      consecutiveWickets++;
+      consecutiveBoundaries = 0;
+      wicketCounter++;
+      recentOutcomes.add('W');
       fallOfWickets.add(FallOfWicket(
         innings: currentInnings,
         wicketNumber: currentWickets,
@@ -335,7 +383,16 @@ class HandCricketEngine {
         overAtFall: formatOvers(currentBalls),
         batterName: actor,
       ));
+    } else {
+      consecutiveWickets = 0;
+      if (runs == 4 || runs == 6 || outcome.isSpecialFive) {
+        consecutiveBoundaries++;
+      } else {
+        consecutiveBoundaries = 0;
+      }
+      recentOutcomes.add(outcome.isSpecialFive ? '5*' : '$runs');
     }
+    if (recentOutcomes.length > 6) recentOutcomes.removeAt(0);
 
     final desc = HandCricketRules.describeBall(
       batterName: actor,
@@ -349,6 +406,8 @@ class HandCricketEngine {
     ballLog.insert(0, '${formatOvers(currentBalls)} — $desc');
     if (ballLog.length > 40) ballLog.removeLast();
 
+    final snapBoundaries = consecutiveBoundaries;
+    final snapWickets = consecutiveWickets;
     bool inningsEnded = false;
     bool matchEnded = false;
 
@@ -358,6 +417,9 @@ class HandCricketEngine {
         targetRuns = innings1Runs + 1;
         isPlayerBatting = !playerBatsFirst;
         phase = InningsPhase.innings2;
+        consecutiveBoundaries = 0;
+        consecutiveWickets = 0;
+        recentOutcomes.clear();
       }
     } else {
       if (innings2Runs >= targetRuns ||
@@ -369,6 +431,8 @@ class HandCricketEngine {
         _finalizeResult();
       }
     }
+    _lastDeliveryBoundaries = snapBoundaries;
+    _lastDeliveryWickets = snapWickets;
 
     return BallDeliveryResult(
       batterPick: batterPick,
@@ -381,6 +445,56 @@ class HandCricketEngine {
       inningsEnded: inningsEnded,
       matchEnded: matchEnded,
       description: desc,
+    );
+  }
+
+  int _lastDeliveryBoundaries = 0;
+  int _lastDeliveryWickets = 0;
+  int get lastDeliveryConsecutiveBoundaries => _lastDeliveryBoundaries;
+  int get lastDeliveryConsecutiveWickets => _lastDeliveryWickets;
+
+  /// Builds a rich, exact-score context payload for Gemini AI commentary.
+  MatchCommentaryContext buildCommentaryContext({
+    required String matchId,
+    required BallDeliveryResult delivery,
+    required CommentaryEventType event,
+    required bool wasPlayerBatting,
+  }) {
+    final inn = delivery.matchEnded ? 2 : (delivery.inningsEnded ? 1 : currentInnings);
+    final ballsBowled = inn == 1 ? innings1Balls : innings2Balls;
+    final rem = (totalBalls - ballsBowled).clamp(0, totalBalls);
+    final scoreNow = delivery.matchEnded
+        ? (result == 'won' ? playerRuns : opponentRuns)
+        : (delivery.inningsEnded ? innings1Runs : currentRuns);
+    final wktsNow = delivery.inningsEnded ? innings1Wickets : currentWickets;
+    final needNow = inn == 2 ? (targetRuns - innings2Runs).clamp(0, 9999) : 0;
+    final winnerName = result == 'won'
+        ? playerName
+        : (result == 'lost' ? opponentName : '');
+
+    return MatchCommentaryContext(
+      eventKey: '${matchId}_${inn}_$ballsBowled',
+      event: event,
+      batsman: wasPlayerBatting ? playerName : opponentName,
+      bowler: wasPlayerBatting ? opponentName : playerName,
+      score: scoreNow,
+      wickets: wktsNow,
+      totalWickets: totalWickets,
+      oversFormatted: formatOvers(ballsBowled),
+      totalOvers: totalOvers,
+      innings: inn,
+      target: targetRuns,
+      runsNeeded: needNow,
+      ballsRemaining: rem,
+      runsOnBall: delivery.runsScored,
+      batterPick: delivery.batterPick,
+      bowlerPick: delivery.bowlerPick,
+      isWicket: delivery.isWicket,
+      isSpecialFive: delivery.isSpecialFive,
+      consecutiveBoundaries: _lastDeliveryBoundaries,
+      consecutiveWickets: _lastDeliveryWickets,
+      recentOutcomes: List<String>.from(recentOutcomes),
+      winner: winnerName,
     );
   }
 

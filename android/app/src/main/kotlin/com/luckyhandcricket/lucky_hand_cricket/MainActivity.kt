@@ -34,7 +34,9 @@ class MainActivity : FlutterActivity() {
     private val soundIds = mutableMapOf<String, Int>()
     private val loadedSounds = mutableSetOf<Int>()
     private var crowdPlayer: MediaPlayer? = null
-    private var currentCrowdVolume = 0.45f
+    private var voicePlayer: MediaPlayer? = null
+    private var currentCrowdVolume = 0.40f
+    private var isCrowdDucked = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -58,11 +60,27 @@ class MainActivity : FlutterActivity() {
                         "setCrowdVolume" -> {
                             val volume = (call.argument<Double>("volume") ?: 0.35).toFloat().coerceIn(0f, 1f)
                             currentCrowdVolume = volume
-                            crowdPlayer?.setVolume(volume, volume)
+                            applyCrowdVolume()
+                            result.success(true)
+                        }
+                        "duckCrowd" -> {
+                            isCrowdDucked = call.argument<Boolean>("ducked") ?: false
+                            applyCrowdVolume()
                             result.success(true)
                         }
                         "stopCrowd" -> {
                             stopCrowdLoop()
+                            result.success(true)
+                        }
+                        "playWavBytes" -> {
+                            val bytes = call.argument<ByteArray>("bytes") ?: ByteArray(0)
+                            val volume = (call.argument<Double>("volume") ?: 0.95).toFloat().coerceIn(0f, 1f)
+                            val cacheKey = call.argument<String>("cacheKey") ?: "gemini_latest"
+                            val ok = playWavBytes(bytes, volume, cacheKey)
+                            result.success(ok)
+                        }
+                        "stopVoice" -> {
+                            stopVoicePlayer()
                             result.success(true)
                         }
                         "vibrate" -> {
@@ -108,13 +126,18 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    private fun applyCrowdVolume() {
+        val v = if (isCrowdDucked) currentCrowdVolume * 0.32f else currentCrowdVolume
+        crowdPlayer?.setVolume(v, v)
+    }
+
     private fun initSoundPool() {
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
         soundPool = SoundPool.Builder()
-            .setMaxStreams(6)
+            .setMaxStreams(10)
             .setAudioAttributes(attrs)
             .build().apply {
                 setOnLoadCompleteListener { _, sampleId, status ->
@@ -124,6 +147,23 @@ class MainActivity : FlutterActivity() {
 
         val soundFiles = listOf(
             "ball_delivery",
+            "ball_bounce",
+            "shot_six_power",
+            "shot_four_crisp",
+            "shot_clean_hit",
+            "shot_weak_mistimed",
+            "shot_edge",
+            "shot_defense",
+            "shot_special_five",
+            "shot_missed",
+            "wicket_stumps",
+            "catch_taken",
+            "crowd_appeal",
+            "crowd_four",
+            "crowd_six",
+            "crowd_excited",
+            "crowd_wicket",
+            "coin_flip",
             "bat_hit",
             "dot_defense",
             "boundary_four",
@@ -148,12 +188,10 @@ class MainActivity : FlutterActivity() {
 
     private fun extractAssetToFile(assetPath: String, target: File): File? {
         return try {
-            if (!target.exists() || target.length() == 0L) {
-                assets.open(assetPath).use { input ->
-                    FileOutputStream(target).use { output ->
-                        input.copyTo(output)
-                    }
-                }
+            // Re-extract if missing or size changed on app update
+            val bytes = assets.open(assetPath).use { it.readBytes() }
+            if (!target.exists() || target.length() != bytes.size.toLong()) {
+                FileOutputStream(target).use { it.write(bytes) }
             }
             target
         } catch (_: Exception) {
@@ -169,11 +207,16 @@ class MainActivity : FlutterActivity() {
             pool.play(sid, volume, volume, 1, 0, 1.0f)
             return
         }
-        // Fallback: one-shot MediaPlayer if SoundPool hasn't finished loading yet
         try {
             val cacheDir = File(cacheDir, "lhc_sounds").apply { mkdirs() }
             val file = extractAssetToFile("flutter_assets/assets/sounds/$name.wav", File(cacheDir, "$name.wav")) ?: return
             val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
             mp.setDataSource(file.absolutePath)
             mp.setVolume(volume, volume)
             mp.setOnCompletionListener { it.release() }
@@ -181,6 +224,63 @@ class MainActivity : FlutterActivity() {
             mp.start()
         } catch (_: Exception) {
         }
+    }
+
+    private fun playWavBytes(bytes: ByteArray, volume: Float, cacheKey: String): Boolean {
+        if (bytes.isEmpty()) return false
+        stopVoicePlayer()
+        return try {
+            val safeKey = cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val dir = File(cacheDir, "lhc_gemini_tts").apply { mkdirs() }
+            val file = File(dir, "$safeKey.wav")
+            FileOutputStream(file).use { it.write(bytes) }
+
+            // Duck stadium crowd smoothly while Gemini commentator speaks
+            isCrowdDucked = true
+            applyCrowdVolume()
+
+            voicePlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setDataSource(file.absolutePath)
+                setVolume(volume, volume)
+                setOnCompletionListener {
+                    isCrowdDucked = false
+                    applyCrowdVolume()
+                    it.release()
+                    if (voicePlayer === it) voicePlayer = null
+                }
+                setOnErrorListener { mp, _, _ ->
+                    isCrowdDucked = false
+                    applyCrowdVolume()
+                    mp.release()
+                    if (voicePlayer === mp) voicePlayer = null
+                    true
+                }
+                prepare()
+                start()
+            }
+            true
+        } catch (_: Exception) {
+            isCrowdDucked = false
+            applyCrowdVolume()
+            false
+        }
+    }
+
+    private fun stopVoicePlayer() {
+        try {
+            voicePlayer?.stop()
+            voicePlayer?.release()
+        } catch (_: Exception) {
+        }
+        voicePlayer = null
+        isCrowdDucked = false
+        applyCrowdVolume()
     }
 
     private fun startCrowdLoop(volume: Float) {
@@ -191,7 +291,7 @@ class MainActivity : FlutterActivity() {
         }
         try {
             if (crowdPlayer != null) {
-                crowdPlayer?.setVolume(volume, volume)
+                applyCrowdVolume()
                 if (crowdPlayer?.isPlaying != true) crowdPlayer?.start()
                 return
             }
@@ -206,8 +306,8 @@ class MainActivity : FlutterActivity() {
                 )
                 setDataSource(file.absolutePath)
                 isLooping = true
-                setVolume(volume, volume)
                 prepare()
+                applyCrowdVolume()
                 start()
             }
         } catch (_: Exception) {
@@ -238,6 +338,7 @@ class MainActivity : FlutterActivity() {
             "hit" -> longArrayOf(0, 50) to intArrayOf(0, 180)
             "boundary" -> longArrayOf(0, 80, 60, 130) to intArrayOf(0, 210, 0, 255)
             "wicket" -> longArrayOf(0, 110, 60, 110, 60, 180) to intArrayOf(0, 255, 0, 220, 0, 255)
+            "toss" -> longArrayOf(0, 40, 40, 40, 40, 80) to intArrayOf(0, 130, 0, 160, 0, 210)
             else -> longArrayOf(0, 35) to intArrayOf(0, 120)
         }
 
@@ -388,9 +489,7 @@ class MainActivity : FlutterActivity() {
                     canvas.drawText(raw.removePrefix("## "), 32f, y, headingPaint)
                     y += 18f
                 }
-                raw.isBlank() -> {
-                    y += 10f
-                }
+                raw.isBlank() -> y += 10f
                 else -> {
                     canvas.drawText(raw, 32f, y, textWhite)
                     y += 16f
@@ -411,6 +510,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        stopVoicePlayer()
         stopCrowdLoop()
         soundPool?.release()
         soundPool = null

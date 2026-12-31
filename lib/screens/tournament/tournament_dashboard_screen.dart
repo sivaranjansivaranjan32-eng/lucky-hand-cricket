@@ -1,9 +1,11 @@
 import 'dart:math';
 import 'package:flutter/material.dart';
 import '../../config/app_theme.dart';
+import '../../models/match_models.dart';
 import '../../models/tournament_models.dart';
 import '../../services/app_state.dart';
 import '../../widgets/common_widgets.dart';
+import '../games/computer_match_screen.dart';
 
 class TournamentDashboardScreen extends StatefulWidget {
   final AppState appState;
@@ -29,6 +31,54 @@ class _TournamentDashboardScreenState extends State<TournamentDashboardScreen> {
     _t = widget.tournament;
   }
 
+  String get _userTeamName {
+    final ut = _t.teams.where((t) => t.isUserTeam).toList();
+    return ut.isNotEmpty ? ut.first.name : '';
+  }
+
+  bool _involvesUserTeam(TournamentFixture fx) =>
+      _userTeamName.isNotEmpty && (fx.teamA == _userTeamName || fx.teamB == _userTeamName);
+
+  void _playFixtureLive(TournamentFixture fx) {
+    final userIsA = fx.teamA == _userTeamName;
+    final playerTeam = userIsA ? fx.teamA : fx.teamB;
+    final oppTeam = userIsA ? fx.teamB : fx.teamA;
+
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ComputerMatchScreen(
+          appState: widget.appState,
+          matchTitle: '${_t.name} • ${fx.stage}',
+          playerTeamLabel: playerTeam,
+          opponentLabel: oppTeam,
+          defaultOvers: 2,
+          defaultWickets: 3,
+          defaultDifficulty: ComputerDifficulty.medium,
+          autoStart: true,
+          tournamentName: _t.name,
+          onMatchCompleted: (eng) async {
+            final scoreA = userIsA ? eng.playerRuns : eng.opponentRuns;
+            final wktsA = userIsA ? eng.opponentWicketsTaken : eng.playerWicketsTaken;
+            final scoreB = userIsA ? eng.opponentRuns : eng.playerRuns;
+            final wktsB = userIsA ? eng.playerWicketsTaken : eng.opponentWicketsTaken;
+            final winner = eng.result == 'won'
+                ? playerTeam
+                : (eng.result == 'lost' ? oppTeam : fx.teamA);
+            await _applyFixtureResult(
+              fx: fx,
+              scoreA: scoreA,
+              wktsA: wktsA,
+              scoreB: scoreB,
+              wktsB: wktsB,
+              winner: winner,
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   Future<void> _simulateFixture(TournamentFixture fx) async {
     final scoreA = 18 + _rng.nextInt(42);
     final wktsA = 1 + _rng.nextInt(5);
@@ -36,7 +86,24 @@ class _TournamentDashboardScreenState extends State<TournamentDashboardScreen> {
     if (scoreB == scoreA) scoreB += 1;
     final wktsB = 1 + _rng.nextInt(5);
     final winner = scoreA > scoreB ? fx.teamA : fx.teamB;
+    await _applyFixtureResult(
+      fx: fx,
+      scoreA: scoreA,
+      wktsA: wktsA,
+      scoreB: scoreB,
+      wktsB: wktsB,
+      winner: winner,
+    );
+  }
 
+  Future<void> _applyFixtureResult({
+    required TournamentFixture fx,
+    required int scoreA,
+    required int wktsA,
+    required int scoreB,
+    required int wktsB,
+    required String winner,
+  }) async {
     final updatedFixtures = _t.fixtures.map((f) {
       if (f.id == fx.id) {
         return f.copyWith(
@@ -119,7 +186,9 @@ class _TournamentDashboardScreenState extends State<TournamentDashboardScreen> {
       updatedAt: DateTime.now().toUtc(),
     );
 
-    setState(() => _t = updated);
+    if (mounted) {
+      setState(() => _t = updated);
+    }
     await widget.appState.saveTournament(updated);
     if (mounted) {
       widget.appState.accessibility.announce(
@@ -260,14 +329,29 @@ class _TournamentDashboardScreenState extends State<TournamentDashboardScreen> {
                     style: const TextStyle(color: AppColors.brightTurf, fontWeight: FontWeight.w700),
                   )
                 else
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(minimumSize: const Size(140, 40)),
-                      onPressed: () => _simulateFixture(fx),
-                      icon: const Icon(Icons.play_arrow, size: 18),
-                      label: const Text('Play Match'),
-                    ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      if (_involvesUserTeam(fx)) ...[
+                        TextButton(
+                          onPressed: () => _simulateFixture(fx),
+                          child: const Text('Quick Sim'),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(minimumSize: const Size(135, 40)),
+                          onPressed: () => _playFixtureLive(fx),
+                          icon: const Icon(Icons.play_arrow, size: 18),
+                          label: const Text('Play Live'),
+                        ),
+                      ] else
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(minimumSize: const Size(140, 40)),
+                          onPressed: () => _simulateFixture(fx),
+                          icon: const Icon(Icons.fast_forward, size: 18),
+                          label: const Text('Simulate'),
+                        ),
+                    ],
                   ),
               ],
             ),

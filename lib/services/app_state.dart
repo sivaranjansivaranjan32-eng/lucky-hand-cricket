@@ -6,6 +6,7 @@ import '../config/firebase_config.dart';
 import '../data/commentary_catalog.dart';
 import '../models/commentary_models.dart';
 import '../models/match_models.dart';
+import '../models/series_models.dart';
 import '../models/team_models.dart';
 import '../models/tournament_models.dart';
 import '../models/user_profile.dart';
@@ -43,6 +44,8 @@ class AppState extends ChangeNotifier {
   List<MatchHistoryRecord> matchHistory = [];
   List<CricketTeam> myTeams = [];
   List<BccTournament> myTournaments = [];
+  List<SavedSquad> savedSquads = [];
+  List<CricketSeries> mySeries = [];
   List<AppNotification> notifications = [];
   String? cloudSyncNotice;
 
@@ -57,13 +60,26 @@ class AppState extends ChangeNotifier {
   static const String _setupDonePrefix = 'lhc_setup_done_';
   static const String _localProfilePrefix = 'lhc_profile_cache_';
   static const String _localPrivatePrefix = 'lhc_private_cache_';
+  static const String _geminiKeyPref = 'lhc_gemini_api_key_local';
+  static const String _savedSquadsPref = 'lhc_saved_squads_v1';
+  static const String _seriesPref = 'lhc_cricket_series_v1';
+  static const String _localTournamentsPref = 'lhc_local_tournaments_v1';
 
   Future<void> initialize() async {
     stage = AppStage.loading;
     notifyListeners();
 
+    // Wire real Gemini WAV playback & automatic crowd ducking into CommentaryService
+    commentary.onPlayWav = media.playGeminiWavBytes;
+    commentary.onStopWav = media.stopGeminiVoice;
+    commentary.onDuckCrowd = media.duckCrowd;
+
     final prefs = await SharedPreferences.getInstance();
     final localVi = prefs.getBool(_viPrefKey) ?? false;
+    final storedGeminiKey = prefs.getString(_geminiKeyPref) ?? '';
+    commentary.setGeminiApiKey(storedGeminiKey);
+    _loadLocalCompetitions(prefs);
+
     accessibility.configure(
       visuallyImpaired: localVi,
       audioFeedback: true,
@@ -98,6 +114,114 @@ class AppState extends ChangeNotifier {
       accessibility.configure(visuallyImpaired: localVi, audioFeedback: true);
     }
     notifyListeners();
+  }
+
+  /// Stores the user's Gemini API key strictly on this device (never synced to Firestore/Git).
+  Future<void> saveGeminiApiKey(String key) async {
+    final clean = key.trim();
+    commentary.setGeminiApiKey(clean);
+    final prefs = await SharedPreferences.getInstance();
+    if (clean.isEmpty) {
+      await prefs.remove(_geminiKeyPref);
+    } else {
+      await prefs.setString(_geminiKeyPref, clean);
+    }
+    notifyListeners();
+  }
+
+  void _loadLocalCompetitions(SharedPreferences prefs) {
+    final rawSquads = prefs.getString(_savedSquadsPref);
+    if (rawSquads != null && rawSquads.isNotEmpty) {
+      try {
+        final list = jsonDecode(rawSquads) as List;
+        savedSquads = list
+            .whereType<Map>()
+            .map((e) => SavedSquad.fromMap(Map<String, dynamic>.from(e)))
+            .toList();
+      } catch (_) {}
+    }
+
+    final rawSeries = prefs.getString(_seriesPref);
+    if (rawSeries != null && rawSeries.isNotEmpty) {
+      try {
+        final list = jsonDecode(rawSeries) as List;
+        mySeries = list
+            .whereType<Map>()
+            .map((e) => CricketSeries.fromMap(Map<String, dynamic>.from(e)))
+            .toList()
+          ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      } catch (_) {}
+    }
+
+    final rawTour = prefs.getString(_localTournamentsPref);
+    if (rawTour != null && rawTour.isNotEmpty) {
+      try {
+        final list = jsonDecode(rawTour) as List;
+        myTournaments = list
+            .whereType<Map>()
+            .map((e) => BccTournament.fromMap(Map<String, dynamic>.from(e)))
+            .toList()
+          ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      } catch (_) {}
+    }
+  }
+
+  Future<void> saveSquad(SavedSquad squad) async {
+    final idx = savedSquads.indexWhere((s) => s.id == squad.id);
+    if (idx >= 0) {
+      savedSquads[idx] = squad;
+    } else {
+      savedSquads.insert(0, squad);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _savedSquadsPref,
+      jsonEncode(savedSquads.map((e) => e.toMap()).toList()),
+    );
+    notifyListeners();
+  }
+
+  Future<void> deleteSquad(String id) async {
+    savedSquads.removeWhere((s) => s.id == id);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _savedSquadsPref,
+      jsonEncode(savedSquads.map((e) => e.toMap()).toList()),
+    );
+    notifyListeners();
+  }
+
+  Future<void> saveSeries(CricketSeries series) async {
+    final idx = mySeries.indexWhere((s) => s.id == series.id);
+    if (idx >= 0) {
+      mySeries[idx] = series;
+    } else {
+      mySeries.insert(0, series);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _seriesPref,
+      jsonEncode(mySeries.map((e) => e.toMap()).toList()),
+    );
+    notifyListeners();
+  }
+
+  Future<void> deleteSeries(String id) async {
+    mySeries.removeWhere((s) => s.id == id);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _seriesPref,
+      jsonEncode(mySeries.map((e) => e.toMap()).toList()),
+    );
+    notifyListeners();
+  }
+
+  Future<void> _persistLocalTournaments() async {
+    final prefs = await SharedPreferences.getInstance();
+    final safe = myTournaments
+        .map((t) => _jsonSafeMap(t.toMap()))
+        .toList();
+    await prefs.setString(_localTournamentsPref, jsonEncode(safe));
   }
 
   Future<String> _validIdToken() async {
@@ -1349,39 +1473,46 @@ class AppState extends ChangeNotifier {
   // ---------------- TOURNAMENTS (BCC + TEAM) ----------------
 
   Future<BccTournament> saveTournament(BccTournament tournament) async {
-    final token = await _validIdToken();
     final existsLocally =
         myTournaments.any((t) => t.tournamentId == tournament.tournamentId);
-    if (existsLocally) {
-      await firestore.updateDocument(
-        idToken: token,
-        path: 'tournaments/${tournament.tournamentId}',
-        data: {
-          'status': tournament.status,
-          'teams': tournament.teams.map((e) => e.toMap()).toList(),
-          'fixtures': tournament.fixtures.map((e) => e.toMap()).toList(),
-          'standings': tournament.standings.map((e) => e.toMap()).toList(),
-          'winnerTeamName': tournament.winnerTeamName,
-          'participantUids': tournament.participantUids,
-        },
-        serverTimestampFields: ['updatedAt'],
-      );
-    } else {
-      await firestore.setDocument(
-        idToken: token,
-        path: 'tournaments/${tournament.tournamentId}',
-        data: tournament.toMap(),
-        createOnly: true,
-        serverTimestampFields: ['createdAt', 'updatedAt'],
-      );
-    }
     final idx = myTournaments.indexWhere((t) => t.tournamentId == tournament.tournamentId);
     if (idx >= 0) {
       myTournaments[idx] = tournament;
     } else {
       myTournaments.insert(0, tournament);
     }
+    await _persistLocalTournaments();
     notifyListeners();
+
+    try {
+      final token = await _validIdToken();
+      if (existsLocally) {
+        await firestore.updateDocument(
+          idToken: token,
+          path: 'tournaments/${tournament.tournamentId}',
+          data: {
+            'status': tournament.status,
+            'teams': tournament.teams.map((e) => e.toMap()).toList(),
+            'fixtures': tournament.fixtures.map((e) => e.toMap()).toList(),
+            'standings': tournament.standings.map((e) => e.toMap()).toList(),
+            'winnerTeamName': tournament.winnerTeamName,
+            'participantUids': tournament.participantUids,
+          },
+          serverTimestampFields: ['updatedAt'],
+        );
+      } else {
+        await firestore.setDocument(
+          idToken: token,
+          path: 'tournaments/${tournament.tournamentId}',
+          data: tournament.toMap(),
+          createOnly: true,
+          serverTimestampFields: ['createdAt', 'updatedAt'],
+        );
+      }
+    } catch (_) {
+      cloudSyncNotice = 'Tournament saved on this device. Cloud sync awaits network / Firestore rules.';
+      notifyListeners();
+    }
     return tournament;
   }
 
